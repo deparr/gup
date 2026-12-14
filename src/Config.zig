@@ -558,8 +558,8 @@ pub const PackageSpec = struct {
                 },
             },
             .macos => switch (self.script) {
-                .dotnet => "macos.universal.zip",
-                .gdscript => "mono_macos.universal.zip",
+                .gdscript => "macos.universal.zip",
+                .dotnet => "mono_macos.universal.zip",
             },
         };
 
