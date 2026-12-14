@@ -42,12 +42,12 @@ pub fn fetchPackage(io: Io, gpa: Allocator, spec: PackageSpec, source: ?SourceHo
     const pretty_print = Io.File.stdout().isTty(io) catch false;
 
     const cache_file = try cache.createPackageFile(io, spec.version, spec.slug);
+    defer cache_file.close(io);
     var io_buf: [2048]u8 = undefined;
     var cache_file_writer = cache_file.writer(io, &io_buf);
 
     try fetchRemote(io, gpa, uri, &cache_file_writer.interface, pretty_print);
 
-    // this is ass and a hack
     if (cache.getPackageFile(io, spec.version, cache.hash_file_name)) |f| {
         f.close(io);
     } else |err| switch (err) {
@@ -83,8 +83,7 @@ pub fn fetchRemote(io: Io, gpa: Allocator, uri: []const u8, writer: *std.Io.Writ
 
     log.debug("remote file has len: {?d}", .{res.head.content_length});
 
-    var spinner: ?std.Io.Future(void) = null;
-    if (display_progress) spinner = io.async(spin, .{io});
+    var spinner: ?std.Io.Future(void) = if (display_progress) io.async(spin, .{io}) else null;
     defer if (spinner) |*f| f.cancel(io);
 
     var body_buf: [8192]u8 = undefined;
