@@ -111,7 +111,7 @@ pub fn installPackage(io: Io, gpa: Allocator, options: InstallOptions, verbose: 
                 }
             }
 
-            if (builtin.target.os.tag == .linux and likely_main_bin) {
+            if (builtin.target.os.tag != .windows and likely_main_bin) {
                 const file = try dest_dir.openFile(io, filename, .{ .mode = .write_only });
                 try file.setPermissions(io, .fromMode(0o744));
                 file.close(io);
