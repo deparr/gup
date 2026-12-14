@@ -136,7 +136,9 @@ pub fn putPackage(io: std.Io, version: Version, sub_path: []const u8, data: []co
 
     const new_file = try version_dir.createFile(io, sub_path, .{ .truncate = true });
     defer new_file.close(io);
-    try new_file.writer(io, &buf).interface.writeAll(data);
+    var writer = new_file.writer(io, &buf);
+    try writer.interface.writeAll(data);
+    try writer.interface.flush();
 }
 
 const CacheFileInfo = struct {
