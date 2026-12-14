@@ -54,7 +54,7 @@ pub fn installPackage(io: Io, gpa: Allocator, options: InstallOptions, verbose: 
     var zip_reader = zip_file.reader(io, &buf);
     try zip_reader.seekTo(0);
 
-    const dest_dir = try std.Io.Dir.cwd().openDir(io, options.dir, .{});
+    const dest_dir = try std.Io.Dir.cwd().createDirPathOpen(io, options.dir, .{});
     errdefer dest_dir.close(io);
     log.info("extracting to {s}", .{options.dir});
     {
