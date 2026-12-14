@@ -44,7 +44,7 @@ pub fn installPackage(io: Io, gpa: Allocator, options: InstallOptions, verbose: 
                 return error.FetchDisallowed;
             }
 
-            try fetch.fetchPackage(io, gpa, spec, .github);
+            try fetch.fetchPackage(io, gpa, spec, .github, options.force_fetch);
 
             break :blk try cache.getPackageFile(io, spec.version, spec.slug);
         },

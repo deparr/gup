@@ -29,12 +29,12 @@ pub fn fetchPackageOptions(io: Io, gpa: Allocator, options: FetchOptions, verbos
         return;
     }
 
-    try fetchPackage(io, gpa, options.spec, options.source_host);
+    try fetchPackage(io, gpa, options.spec, options.source_host, options.force);
 }
 
-pub fn fetchPackage(io: Io, gpa: Allocator, spec: PackageSpec, source: ?SourceHost) !void {
+pub fn fetchPackage(io: Io, gpa: Allocator, spec: PackageSpec, source: ?SourceHost, was_forced: bool) !void {
     var uri_buf: [1024]u8 = undefined;
-    var uri = if (source) |sh|
+    const uri = if (source) |sh|
         try makeUri(&uri_buf, spec, sh)
     else
         try makeGithubUri(&uri_buf, spec); // we should always have a source here
@@ -47,21 +47,30 @@ pub fn fetchPackage(io: Io, gpa: Allocator, spec: PackageSpec, source: ?SourceHo
     var cache_file_writer = cache_file.writer(io, &io_buf);
 
     try fetchRemote(io, gpa, uri, &cache_file_writer.interface, pretty_print);
-
-    if (cache.getPackageFile(io, spec.version, cache.hash_file_name)) |f| {
-        f.close(io);
-    } else |err| switch (err) {
-        error.FileNotFound => {
-            const hash_file = try cache.createPackageFile(io, spec.version, cache.hash_file_name);
-            defer hash_file.close(io);
-            var hash_file_writer = hash_file.writer(io, &io_buf);
-            uri = try hashFileUri(&uri_buf, spec.version);
-            try fetchRemote(io, gpa, uri, &hash_file_writer.interface, pretty_print);
-        },
-        else => {
-            log.err("unable to create {f} hash file {t}", .{ spec.version, err });
-        },
+    if (was_forced) {
+        try fetchPackageSums(io, gpa, spec.version, pretty_print);
+    } else {
+        if (cache.getPackageFile(io, spec.version, cache.hash_file_name)) |f| {
+            f.close(io);
+        } else |err| switch (err) {
+            error.FileNotFound => {
+                try fetchPackageSums(io, gpa, spec.version, pretty_print);
+            },
+            else => {
+                log.err("unable to create {f} hash file {t}", .{ spec.version, err });
+            },
+        }
     }
+}
+
+fn fetchPackageSums(io: Io, gpa: Allocator, version: Version, pretty_print: bool) !void {
+    const hash_file = try cache.createPackageFile(io, version, cache.hash_file_name);
+    defer hash_file.close(io);
+    var iobuf: [2048]u8 = undefined;
+    var hash_file_writer = hash_file.writer(io, &iobuf);
+    var uri_buf: [1024]u8 = undefined;
+    const uri = try hashFileUri(&uri_buf, version);
+    try fetchRemote(io, gpa, uri, &hash_file_writer.interface, pretty_print);
 }
 
 pub fn fetchRemote(io: Io, gpa: Allocator, uri: []const u8, writer: *std.Io.Writer, display_progress: bool) !void {
