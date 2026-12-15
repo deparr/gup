@@ -3,3 +3,5 @@
 /zig-pkg/
 *.zip
 testdir/
+test-cache/
+test-install/

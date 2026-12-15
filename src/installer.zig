@@ -5,22 +5,22 @@ const fetch = @import("fetch.zig");
 const Config = @import("Config.zig");
 
 const Io = std.Io;
+const mem = std.mem;
+const path = std.fs.path;
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.install);
-
 const InstallOptions = Config.Command.Install;
-
 
 pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOptions, verbose: bool, dry_run: bool) !void {
     if (dry_run) {
         switch (options.install_source) {
-            .local => |path| log.info("would attempt to extract from local file: {s}", .{path}),
+            .local => |local_path| log.info("would attempt to extract from local file: {s}", .{local_path}),
             .remote => {
                 var buf: [256]u8 = undefined;
                 log.info("would attempt to fetch from remote: {s}", .{try fetch.makeGithubUri(&buf, options.spec)});
             },
         }
-        log.info("would attempt to extract to: {s}", .{ options.dir });
+        log.info("would attempt to extract to: {s}", .{options.dir});
         return;
     }
 
@@ -29,13 +29,13 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
     const cwd = std.Io.Dir.cwd();
     var buf: [4096]u8 = undefined;
     var zip_file = blk: switch (options.install_source) {
-        .local => |path| {
-            log.info("unpacking local zip: {s}", .{path});
-            break :blk try cwd.openFile(io, path, .{});
+        .local => |local_path| {
+            log.info("unpacking local zip: {s}", .{local_path});
+            break :blk try cwd.openFile(io, local_path, .{});
         },
         .remote => {
             if (!options.force_fetch and try cache.packageIsValid(io, spec)) {
-                log.debug("cache hit on {s}", .{spec.slug});
+                if (verbose) log.debug("cache hit on {s}", .{spec.slug});
                 break :blk try cache.openPackageFile(io, spec.version, spec.slug);
             }
 
@@ -56,15 +56,24 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
 
     const dest_dir = try std.Io.Dir.cwd().createDirPathOpen(io, options.dir, .{});
     errdefer dest_dir.close(io);
+
     log.info("extracting to {s}", .{options.dir});
+
+    var extracted = std.ArrayList([]const u8).empty;
+    defer {
+        for (extracted.items) |p| gpa.free(p);
+        extracted.deinit(gpa);
+    }
     {
         var filename_buf: [512]u8 = undefined;
-        var it = try std.zip.Iterator.init(&zip_reader);
-        while (try it.next()) |entry| {
+        var iter = try std.zip.Iterator.init(&zip_reader);
+        while (try iter.next()) |entry| {
             entry.extract(&zip_reader, .{}, &filename_buf, dest_dir) catch |err| switch (err) {
                 error.PathAlreadyExists => {
-                    if (verbose)
-                        log.info("{s} already exists, skipping", .{filename_buf[0..entry.filename_len]});
+                    const name = filename_buf[0..entry.filename_len];
+                    if (verbose) log.info("{s} already exists, skipping", .{name});
+                    if (name.len > 0 and name[name.len - 1] != '/')
+                        try extracted.append(gpa, try gpa.dupe(u8, name));
                     continue;
                 },
                 else => {
@@ -72,55 +81,44 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
                     continue;
                 },
             };
-            const filename = filename_buf[0..entry.filename_len];
-            if (verbose)
-                log.info("extracted {s}", .{filename});
+            const name = filename_buf[0..entry.filename_len];
+            if (verbose) log.info("extracted {s}", .{name});
+            if (name.len > 0 and name[name.len - 1] != '/')
+                try extracted.append(gpa, try gpa.dupe(u8, name));
+        }
+    }
 
-            const likely_main_bin = likelyMainBinary(filename);
-            if (verbose and likely_main_bin)
-                log.info("likely main bin {s}", .{filename});
-
-            if (options.setup_links and likely_main_bin) {
-                const console = if (std.mem.find(u8, filename, "console")) |_| "_console" else "";
-                const ext = if (builtin.target.os.tag == .windows) ".exe" else "";
-
-                var symlink_path_buf: [64]u8 = undefined;
-                const symlink_path = try std.mem.print(&symlink_path_buf, "{s}{s}{s}", .{ options.link_name, console, ext });
-
-                const should_link = blk: {
-                    if (dest_dir.statFile(io, symlink_path, .{ .follow_symlinks = false })) |stat| {
-                        if (stat.kind != .sym_link) {
-                            log.warn("won't remove non-symlink {s} to link to {s}", .{ symlink_path, filename });
-                            break :blk false;
-                        }
-                        try dest_dir.deleteFile(io, symlink_path);
-                        break :blk true;
-                    } else |err| switch (err) {
-                        error.FileNotFound => break :blk true,
-                        else => {
-                            log.warn("won't link due to stat error: {t}", .{err});
-                            break :blk false;
-                        },
-                    }
-                };
-
-                if (should_link) {
-                    dest_dir.symLink(io, filename, symlink_path, .{}) catch |err| {
-                        log.err("unable to link {s} -> {s}: {t}", .{ symlink_path, filename, err });
-                    };
-                }
-            }
-
-            if (builtin.target.os.tag != .windows and likely_main_bin) {
-                const file = try dest_dir.openFile(io, filename, .{ .mode = .write_only });
-                try file.setPermissions(io, .fromMode(0o744));
-                file.close(io);
-            }
+    var linked: usize = 0;
+    for (extracted.items) |name| {
+        if (!isMainBinary(name, options.spec.platform)) continue;
+        if (verbose) log.info("found main bin: {s}", .{name});
+        makeExecutable(io, dest_dir, name, options.spec.platform) catch |err| {
+            log.warn("unable to set executable permissions on '{s}': {t}", .{ name, err });
+        };
+        if (options.setup_links) {
+            const made_link = linkBinary(io, dest_dir, name, options.link_name) catch |err| blk: {
+                log.err("unable to create symlink for {s}: {t}", .{ name, err });
+                break :blk false;
+            };
+            linked += @intFromBool(made_link);
         }
     }
 
     if (options.setup_links) {
-        log.info("symlinked binaries to {s}", .{options.link_name});
+        switch (spec.platform) {
+            .android,
+            .web,
+            .pico,
+            .horizon,
+            => log.warn("setup-links was given but this platform has nothing to link", .{}),
+            .linux,
+            .macos,
+            .windows,
+            => if (linked == 0)
+                log.warn("no binaries were symlinked", .{})
+            else
+                log.info("symlinked {d} binaries as {s}*", .{ linked, options.link_name }),
+        }
     }
 
     if (options.self_contained) {
@@ -137,12 +135,85 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
     dest_dir.close(io);
 }
 
-fn likelyMainBinary(name: []const u8) bool {
-    if (std.mem.endsWith(u8, name, &.{std.fs.path.sep})) return false;
-    const ext = std.fs.path.extension(name);
-    if (std.mem.eql(u8, ext, ".exe")) return true;
-    if (std.mem.eql(u8, ext, ".x86_64")) return true;
-    if (std.mem.eql(u8, ext, ".arm64")) return true;
-    if (std.mem.find(u8, name, "console") != null) return true;
-    return false;
+fn isMainBinary(name: []const u8, platform: Config.Platform) bool {
+    if (name.len == 0) return false;
+    const last = name[name.len - 1];
+    if (last == '/' or last == '\\') return false;
+
+    const base = path.basename(name);
+    const ext = path.extension(base);
+
+    return switch (platform) {
+        .windows => strcmp(ext, ".exe") and mem.startsWith(u8, base, "Godot"),
+        .linux => mem.startsWith(u8, base, "Godot") and
+            (strcmp(ext, ".x86_64") or
+                strcmp(ext, ".x86_32") or
+                strcmp(ext, ".arm64") or
+                strcmp(ext, ".arm32")),
+        .macos => strcmp(base, "Godot") and
+            mem.find(u8, name, "Contents/MacOS/") != null,
+        .android, .web, .horizon, .pico => false,
+    };
+}
+
+fn strcmp(a: []const u8, b: []const u8) bool {
+    return mem.eql(u8, a, b);
+}
+
+fn makeExecutable(io: Io, dir: Io.Dir, name: []const u8, platform: Config.Platform) !void {
+    // only linux and macos binaries need to set permissions
+    switch (platform) {
+        .linux, .macos => {},
+        .windows, .android, .pico, .horizon, .web => return,
+    }
+
+    // host windows never needs to set permissions
+    if (builtin.target.os.tag == .windows) return;
+
+    try dir.setFilePermissions(io, name, .fromMode(0o755), .{});
+}
+
+fn linkBinary(io: Io, dir: Io.Dir, name: []const u8, link_name: []const u8) !bool {
+    if (!strcmp(link_name, path.basename(link_name))) {
+        log.err("link-name must not be a path", .{});
+        return false;
+    }
+    const is_console = mem.find(u8, path.basename(name), "console") != null;
+    const suffix = if (is_console) "_console" else "";
+    const ext = if (builtin.target.os.tag == .windows) ".exe" else "";
+    const basename = if (builtin.target.os.tag == .windows) blk: {
+        if (std.ascii.eqlIgnoreCase(path.extension(link_name), ".exe"))
+            break :blk link_name[0 .. link_name.len - 4];
+        break :blk link_name;
+    } else link_name;
+
+    if (basename.len == 0) {
+        log.err("link-name must not be empty", .{});
+        return false;
+    }
+
+    var symlink_name_buf: [std.fs.max_name_bytes]u8 = undefined;
+    const symlink_name = try mem.print(&symlink_name_buf, "{s}{s}{s}", .{ basename, suffix, ext });
+
+    if (dir.statFile(io, symlink_name, .{ .follow_symlinks = false })) |stat| {
+        if (stat.kind != .sym_link) {
+            log.warn("won't remove non-symlink '{s}' to link to '{s}'", .{ symlink_name, name });
+            return false;
+        }
+
+        // windows fails on dir.symLink if name already exists
+        dir.deleteFile(io, symlink_name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+    } else |err| switch (err) {
+        error.FileNotFound => {},
+        else => {
+            log.warn("did not link, unable to stat previous symlink: {t}", .{err});
+            return err;
+        },
+    }
+
+    try dir.symLink(io, name, symlink_name, .{});
+    return true;
 }
