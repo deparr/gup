@@ -37,7 +37,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var cache = try Cache.init(io, environ, null, config.verbose);
+    var cache = try Cache.init(io, environ, config.cache_dir, config.verbose);
     defer cache.deinit(io);
     switch (config.command) {
         .install => |install_options| {
@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
             try fetch.fetchPackageOptions(io, gpa, cache, fetch_options, config.verbose, config.dry_run);
         },
         .cache => |cache_options| {
-            try cache.command(io, gpa, cache_options, config.verbose, config.dry_run);
+            try cache.command(io, cache_options, config.verbose, config.dry_run);
         },
         .help => unreachable,
     }

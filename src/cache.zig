@@ -6,12 +6,10 @@ const hex = @import("hex.zig");
 const Cache = @This();
 
 const Io = std.Io;
-const Allocator = std.mem.Allocator;
 const PackageSpec = Config.PackageSpec;
 const Version = Config.Version;
 const CacheCommand = Config.Command.Cache;
 const path = std.fs.path;
-const assert = std.debug.assert;
 const Sha512 = std.crypto.hash.sha2.Sha512;
 
 const log = std.log.scoped(.cache);
@@ -23,6 +21,7 @@ root: Io.Dir,
 pub fn init(io: std.Io, environ: *std.process.Environ.Map, override_dir: ?[]const u8, verbose: bool) !Cache {
     const root_prefix = "gup";
 
+    var root_path_buf: [256]u8 = undefined;
     const root_path = blk: {
         if (override_dir) |override| break :blk override;
         if (environ.get("GUP_CACHE_HOME")) |gup_cache| break :blk gup_cache;
@@ -37,8 +36,7 @@ pub fn init(io: std.Io, environ: *std.process.Environ.Map, override_dir: ?[]cons
                 return error.NoCacheDir;
             },
         };
-        var buf: [256]u8 = undefined;
-        break :blk try std.mem.print(&buf, "{f}", .{joiner});
+        break :blk try std.mem.print(&root_path_buf, "{f}", .{joiner});
     };
 
     const root_dir = std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{ .open_options = .{ .follow_symlinks = true, .iterate = true } }) catch |err| {
@@ -57,16 +55,16 @@ pub fn deinit(self: *Cache, io: Io) void {
     self.* = undefined;
 }
 
-pub fn command(self: Cache, io: Io, gpa: Allocator, options: CacheCommand, verbose: bool, dry_run: bool) !void {
+pub fn command(self: Cache, io: Io, options: CacheCommand, verbose: bool, dry_run: bool) !void {
     switch (options.sub_command) {
-        .list => try self.list(io, gpa, options.versions, verbose),
-        .clean => try self.clean(io, gpa, options.versions, verbose, dry_run),
+        .list => try self.list(io, options.versions),
+        .clean => try self.clean(io, options.versions, verbose, dry_run),
     }
 }
 
 pub fn packageIsValid(self: Cache, io: std.Io, spec: PackageSpec) !bool {
     var path_buf: [256]u8 = undefined;
-    const version_dir_path = try std.mem.print(&path_buf, "{f}-{s}", .{ spec.version, spec.version.flavor });
+    const version_dir_path = try versionDirName(&path_buf, spec.version);
     const version_dir = self.root.openDir(io, version_dir_path, .{}) catch |err| switch (err) {
         error.FileNotFound => return false,
         else => return err,
@@ -113,8 +111,10 @@ pub fn packageIsValid(self: Cache, io: std.Io, spec: PackageSpec) !bool {
 }
 
 pub fn openPackageFile(self: Cache, io: std.Io, version: Version, sub_path: []const u8) !std.Io.File {
+    var version_name_buf: [64]u8 = undefined;
+    const version_name = try versionDirName(&version_name_buf, version);
     var path_buf: [256]u8 = undefined;
-    const package_path = try std.mem.print(&path_buf, "{f}-{s}/{s}", .{ version, version.flavor, sub_path });
+    const package_path = try std.mem.print(&path_buf, "{s}/{s}", .{ version_name, sub_path });
     return self.root.openFile(io, package_path, .{});
 }
 
@@ -124,6 +124,7 @@ const Writer = struct {
     final_name: []const u8,
     tmp_name_buf: [std.fs.max_name_bytes]u8,
     tmp_len: usize,
+    closed: bool = false,
 
     pub fn tmpName(self: *const Writer) []const u8 {
         return self.tmp_name_buf[0..self.tmp_len];
@@ -131,23 +132,32 @@ const Writer = struct {
 
     pub fn commit(self: *Writer, io: Io) !void {
         self.file.close(io);
-        defer self.dir.close(io);
-        try self.dir.rename(self.tmpName(), self.dir, self.final_name, io);
+        self.dir.rename(self.tmpName(), self.dir, self.final_name, io) catch |err| {
+            self.dir.deleteFile(io, self.tmpName()) catch {};
+            self.dir.close(io);
+            self.closed = true;
+            return err;
+        };
+        self.dir.close(io);
+        self.closed = true;
     }
 
     pub fn abort(self: *Writer, io: Io) void {
+        if (self.closed) return;
         self.file.close(io);
         self.dir.deleteFile(io, self.tmpName()) catch {};
         self.dir.close(io);
+        self.closed = true;
     }
 };
 
 pub fn fileWriter(self: Cache, io: Io, version: Version, final_name: []const u8) !Writer {
     var path_buf: [256]u8 = undefined;
-    const version_path = try std.mem.print(&path_buf, "{f}-{s}", .{ version, version.flavor });
+    const version_path = try versionDirName(&path_buf, version);
     const version_dir = try self.root.createDirPathOpen(io, version_path, .{});
+    errdefer version_dir.close(io);
 
-    const tmp_name = try std.mem.print(&path_buf, "{s}.tmp", .{ final_name });
+    const tmp_name = try std.mem.print(&path_buf, "{s}.tmp", .{final_name});
     const tmp_file = try version_dir.createFile(io, tmp_name, .{ .truncate = true });
 
     var writer = Writer{
@@ -155,38 +165,22 @@ pub fn fileWriter(self: Cache, io: Io, version: Version, final_name: []const u8)
         .file = tmp_file,
         .final_name = final_name,
         .tmp_name_buf = undefined,
-        .tmp_len = tmp_name.len
+        .tmp_len = tmp_name.len,
     };
     @memcpy(writer.tmp_name_buf[0..tmp_name.len], tmp_name);
 
     return writer;
 }
 
-const CacheFileInfo = struct {
-    path: []const u8,
-    size: u64,
-};
-
-const CacheDirInfo = struct {
-    path: []const u8,
-    files: std.ArrayList(CacheFileInfo),
-
-    fn deinit(self: *CacheDirInfo, gpa: Allocator) void {
-        gpa.free(self.path);
-        for (self.files.items) |f| gpa.free(f.path);
-        self.files.deinit(gpa);
-    }
-};
-
 const HumanSize = struct {
-    count: usize,
+    count: u64,
     magnitude: enum {
         bytes,
         kilo,
         mega,
         giga,
 
-        fn fromBytes(b: usize) @This() {
+        fn fromBytes(b: u64) @This() {
             return switch (b) {
                 0...1023 => .bytes,
                 1024...1048575 => .kilo,
@@ -210,8 +204,8 @@ const HumanSize = struct {
     }
 };
 
-fn readableSize(size: usize) HumanSize {
-    var power: usize = 1;
+fn readableSize(size: u64) HumanSize {
+    var power: u64 = 1;
     while (size / (power * 1024) > 0) power *= 1024;
     return .{
         .count = size / power,
@@ -219,142 +213,110 @@ fn readableSize(size: usize) HumanSize {
     };
 }
 
-fn list(self: Cache, io: Io, gpa: Allocator, versions: ?[]Version, verbose: bool) !void {
-    const max_depth = 10;
-    _ = verbose;
+fn versionDirName(buf: []u8, v: Version) ![]const u8 {
+    return std.mem.print(buf, "{f}", .{std.fmt.alt(v, .formatFlavor)});
+}
 
-    var root_path_buf: [256]u8 = undefined;
-    // todo docs advise against Dir.realPath()
-    const root_path_len = try self.root.realPath(io, &root_path_buf);
-
-    var iter = try self.root.walkSelectively(gpa);
-    defer iter.deinit();
-
-    var root_info = try std.ArrayList(CacheDirInfo).initCapacity(gpa, 10);
-    defer {
-        for (root_info.items) |*d| d.deinit(gpa);
-        root_info.deinit(gpa);
-    }
-
-    var version_str_buf: [64]u8 = undefined;
-    while (try iter.next(io)) |entry| {
-        if (entry.depth() > max_depth) {
-            log.warn("cache list max depth reached", .{});
-            break;
-        }
-
-        switch (entry.kind) {
-            .directory => {
-                // todo man I hate this
-                if (versions) |vs| {
-                    for (vs) |v| {
-                        const version_str = try std.mem.print(&version_str_buf, "{f}", .{std.fmt.alt(v, .formatFlavor)});
-                        if (std.mem.eql(u8, version_str, entry.path)) {
-                            try iter.enter(io, entry);
-                            try root_info.append(gpa, .{
-                                .path = try gpa.dupe(u8, entry.path),
-                                .files = .empty,
-                            });
-                        }
-                    }
-                } else {
-                    try iter.enter(io, entry);
-                    try root_info.append(gpa, .{
-                        .path = try gpa.dupe(u8, entry.path),
-                        .files = .empty,
-                    });
-                }
-            },
-            .file => {
-                const dir = path.dirname(entry.path) orelse ".";
-                var dir_info = for (root_info.items) |*dir_info| {
-                    if (std.mem.eql(u8, dir_info.path, dir)) break dir_info;
-                } else {
-                    log.warn("missing dir info '{s}' for file '{s}'", .{ dir, entry.path });
-                    continue;
-                };
-                const stat = try entry.dir.statFile(io, entry.basename, .{});
-                try dir_info.files.append(gpa, .{
-                    .path = try gpa.dupe(u8, entry.basename),
-                    .size = stat.size,
-                });
-            },
-            else => {},
-        }
-    }
-
+fn list(self: Cache, io: Io, versions: ?[]Version) !void {
     var out_buf: [2048]u8 = undefined;
     var stdout = Io.File.stdout().writer(io, &out_buf);
-    var writer = &stdout.interface;
+    const writer = &stdout.interface;
 
-    try writer.print("gup cache '{s}':\n", .{root_path_buf[0..root_path_len]});
-    var root_total_size: u64 = 0;
-    for (root_info.items) |dir_info| {
-        var dir_total_size: u64 = 0;
-        var biggest_file_name_len: usize = 0;
-        for (dir_info.files.items) |item| {
-            dir_total_size += item.size;
-            biggest_file_name_len = @max(item.path.len, biggest_file_name_len);
+    try writer.print("gup cache:\n", .{});
+    var root_total: u64 = 0;
+
+    if (versions) |vs| {
+        for (vs) |v| {
+            var name_buf: [64]u8 = undefined;
+            const name = try versionDirName(&name_buf, v);
+            root_total += try self.listDir(io, writer, name);
         }
-
-        try writer.print("  {s}/", .{dir_info.path});
-        _ = try writer.splatByte(' ', biggest_file_name_len -| dir_info.path.len + 1);
-        try writer.print("  {f}\n", .{readableSize(dir_total_size)});
-
-        for (dir_info.files.items, 0..) |item, i| {
-            if (i < dir_info.files.items.len - 1)
-                try writer.print("  ├ {s}", .{item.path})
-            else
-                try writer.print("  └ {s}", .{item.path});
-            _ = try writer.splatByte(' ', biggest_file_name_len - item.path.len);
-            try writer.print("  {f}\n", .{readableSize(item.size)});
+    } else {
+        var iter = self.root.iterate();
+        while (try iter.next(io)) |entry| {
+            if (entry.kind != .directory) {
+                log.warn("stray file in cache root: {s}", .{entry.name});
+                continue;
+            }
+            root_total += try self.listDir(io, writer, entry.name);
         }
-
-        try writer.writeByte('\n');
-        root_total_size += dir_total_size;
     }
-    try writer.print("total_size: {f}\n", .{readableSize(root_total_size)});
+
+    if (root_total > 0)
+        try writer.print("total_size: {f}\n", .{readableSize(root_total)});
     try writer.flush();
 }
 
-fn clean(self: Cache, io: Io, gpa: Allocator, versions: ?[]Version, verbose: bool, dry_run: bool) !void {
-    _ = gpa;
+fn listDir(self: Cache, io: Io, writer: *Io.Writer, dir_name: []const u8) !u64 {
+    var dir = self.root.openDir(io, dir_name, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => {
+            try writer.print("  {s}/  0B (not cached)\n\n", .{dir_name});
+            return 0;
+        },
+        else => return err,
+    };
+    defer dir.close(io);
 
-    var root_path_buf: [256]u8 = undefined;
-    // todo docs advise against Dir.realPath()
-    const root_path_len = try self.root.realPath(io, &root_path_buf);
-    const root_path = root_path_buf[0..root_path_len];
-
-    if (versions) |vs| {
-        if (dry_run) {
-            for (vs) |v| log.info("would attempt to recursively delete directory: {s}/{f}", .{ root_path, std.fmt.alt(v, .formatFlavor) });
-        } else {
-            var version_str_buf: [64]u8 = undefined;
-            for (vs) |v| {
-                const version_str = try std.mem.print(&version_str_buf, "{f}", .{std.fmt.alt(v, .formatFlavor)});
-                if (verbose)
-                    log.info("deleting {s}/{f}/* ...", .{ root_path, std.fmt.alt(v, .formatFlavor) });
-                // todo should this try?
-                try self.root.deleteTree(io, version_str);
-            }
-        }
-        return;
-    }
-
-    if (dry_run) {
-        log.info("would attempt to recursively delete directory: {s}", .{root_path});
-        return;
-    }
-
-    var iter = self.root.iterate();
+    var dir_total: u64 = 0;
+    var max_name_len: usize = 0;
+    var count: usize = 0;
+    var iter = dir.iterateAssumeFirstIteration();
     while (try iter.next(io)) |entry| {
-        switch (entry.kind) {
-            .directory => {
-                if (verbose)
-                    log.info("deleting {s}/{s}/* ...", .{ root_path, entry.name });
-                try self.root.deleteTree(io, entry.name);
-            },
-            else => log.warn("skipping non directory from cache clean: {s}", .{entry.name}),
-        }
+        if (entry.kind != .file) continue;
+        const stat = try dir.statFile(io, entry.name, .{});
+        dir_total += stat.size;
+        max_name_len = @max(max_name_len, entry.name.len);
+        count += 1;
     }
+
+    try writer.print("  {s}/", .{dir_name});
+    _ = try writer.splatByte(' ', max_name_len -| dir_name.len + 1);
+    try writer.print("  {f}\n", .{readableSize(dir_total)});
+
+    var i: usize = 0;
+    iter = dir.iterate();
+    while (try iter.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        const stat = try dir.statFile(io, entry.name, .{});
+        i += 1;
+        try writer.print("  {s} {s}", .{ if (i < count) "├" else "└", entry.name });
+        _ = try writer.splatByte(' ', max_name_len - entry.name.len);
+        try writer.print("  {f}\n", .{readableSize(stat.size)});
+    }
+
+    try writer.writeByte('\n');
+
+    return dir_total;
+}
+
+fn clean(self: Cache, io: Io, versions: ?[]Version, verbose: bool, dry_run: bool) !void {
+    if (versions) |vs| {
+        for (vs) |v| {
+            var name_buf: [64]u8 = undefined;
+            const name = try versionDirName(&name_buf, v);
+            try self.cleanDir(io, name, verbose, dry_run);
+        }
+        return;
+    }
+
+    var it = self.root.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) {
+            log.warn("stray file in cache root: {s}", .{entry.name});
+            continue;
+        }
+        try self.cleanDir(io, entry.name, verbose, dry_run);
+    }
+}
+
+fn cleanDir(self: Cache, io: Io, dir_name: []const u8, verbose: bool, dry_run: bool) !void {
+    if (dry_run) {
+        log.info("would remove: {s}/", .{dir_name});
+        return;
+    }
+    if (verbose) log.info("removing {s}/", .{dir_name});
+    self.root.deleteTree(io, dir_name) catch |err| {
+        log.err("deleting {s}: {t}", .{ dir_name, err });
+        return err;
+    };
 }

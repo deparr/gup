@@ -18,6 +18,7 @@ pub const ParseError = error{
 command: Command,
 verbose: bool,
 dry_run: bool,
+cache_dir: ?[]const u8,
 
 pub fn parse(arena: std.mem.Allocator, environ: *std.process.Environ.Map, cli_args: []const []const u8) ParseError!Config {
     var config: Config = .initDefault();
@@ -54,7 +55,12 @@ pub fn parse(arena: std.mem.Allocator, environ: *std.process.Environ.Map, cli_ar
 }
 
 fn initDefault() Config {
-    return .{ .command = .{ .help = Config.usage }, .verbose = builtin.optimize == .debug, .dry_run = false };
+    return .{
+        .command = .{ .help = Config.usage },
+        .verbose = builtin.optimize == .debug,
+        .dry_run = false,
+        .cache_dir = null,
+    };
 }
 
 fn initEnv(self: *Config, env: *std.process.Environ.Map) void {
@@ -321,9 +327,9 @@ pub const Command = union(Tag) {
 
                 var pair_it = std.mem.tokenizeScalar(u8, maybe_pair, '=');
                 const key, const value = .{ pair_it.next().?, pair_it.rest() };
-                _ = value;
 
                 if (strcmp(key, "dir") or strcmp(key, "d")) {
+                    core.cache_dir = value;
                 } else if (strcmp(key, "dry-run") or strcmp(key, "n")) {
                     core.dry_run = true;
                 } else {
