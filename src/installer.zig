@@ -1,6 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const cache = @import("cache.zig");
+const Cache = @import("Cache.zig");
 const fetch = @import("fetch.zig");
 const Config = @import("Config.zig");
 
@@ -11,7 +11,7 @@ const log = std.log.scoped(.install);
 const InstallOptions = Config.Command.Install;
 
 
-pub fn installPackage(io: Io, gpa: Allocator, options: InstallOptions, verbose: bool, dry_run: bool) !void {
+pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOptions, verbose: bool, dry_run: bool) !void {
     if (dry_run) {
         switch (options.install_source) {
             .local => |path| log.info("would attempt to extract from local file: {s}", .{path}),
@@ -36,7 +36,7 @@ pub fn installPackage(io: Io, gpa: Allocator, options: InstallOptions, verbose: 
         .remote => {
             if (!options.force_fetch and try cache.packageIsValid(io, spec)) {
                 log.debug("cache hit on {s}", .{spec.slug});
-                break :blk try cache.getPackageFile(io, spec.version, spec.slug);
+                break :blk try cache.openPackageFile(io, spec.version, spec.slug);
             }
 
             if (options.disallow_fetch) {
@@ -44,9 +44,9 @@ pub fn installPackage(io: Io, gpa: Allocator, options: InstallOptions, verbose: 
                 return error.FetchDisallowed;
             }
 
-            try fetch.fetchPackage(io, gpa, spec, .github, options.force_fetch);
+            try fetch.fetchPackage(io, gpa, cache, spec, .github, options.force_fetch);
 
-            break :blk try cache.getPackageFile(io, spec.version, spec.slug);
+            break :blk try cache.openPackageFile(io, spec.version, spec.slug);
         },
     };
 

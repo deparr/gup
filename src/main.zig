@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 const download_urls = @import("download_urls");
 
 const Config = @import("Config.zig");
-const cache = @import("cache.zig");
+const Cache = @import("Cache.zig");
 const fetch = @import("fetch.zig");
 const installer = @import("installer.zig");
 const progress = @import("progress.zig");
@@ -32,23 +32,23 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
 
-    errdefer cache.deinit(io);
+    if (config.command == .help) {
+        try std.Io.File.stdout().writeStreamingAll(io, config.command.help);
+        return;
+    }
+
+    var cache = try Cache.init(io, environ, null, config.verbose);
+    defer cache.deinit(io);
     switch (config.command) {
-        .help => |usage| {
-            try std.Io.File.stdout().writeStreamingAll(io, usage);
-        },
         .install => |install_options| {
-            try cache.init(io, environ, config.verbose);
-            try installer.installPackage(io, gpa, install_options, config.verbose, config.dry_run);
+            try installer.installPackage(io, gpa, cache, install_options, config.verbose, config.dry_run);
         },
         .fetch => |fetch_options| {
-            try cache.init(io, environ, config.verbose);
-            try fetch.fetchPackageOptions(io, gpa, fetch_options, config.verbose, config.dry_run);
+            try fetch.fetchPackageOptions(io, gpa, cache, fetch_options, config.verbose, config.dry_run);
         },
         .cache => |cache_options| {
-            try cache.init(io, environ, config.verbose);
             try cache.command(io, gpa, cache_options, config.verbose, config.dry_run);
         },
+        .help => unreachable,
     }
-    cache.deinit(io);
 }

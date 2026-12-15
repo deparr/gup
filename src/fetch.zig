@@ -2,7 +2,7 @@ const std = @import("std");
 const download_urls = @import("download_urls");
 const Config = @import("Config.zig");
 const progress = @import("progress.zig");
-const cache = @import("cache.zig");
+const Cache = @import("Cache.zig");
 
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -13,7 +13,7 @@ const FetchOptions = Config.Command.Fetch;
 
 const log = std.log.scoped(.fetch);
 
-pub fn fetchPackageOptions(io: Io, gpa: Allocator, options: FetchOptions, verbose: bool, dry_run: bool) !void {
+pub fn fetchPackageOptions(io: Io, gpa: Allocator, cache: Cache, options: FetchOptions, verbose: bool, dry_run: bool) !void {
     if (!options.force and try cache.packageIsValid(io, options.spec)) {
         if (verbose)
             log.debug("cache hit on {s}", .{options.spec.slug});
@@ -29,10 +29,10 @@ pub fn fetchPackageOptions(io: Io, gpa: Allocator, options: FetchOptions, verbos
         return;
     }
 
-    try fetchPackage(io, gpa, options.spec, options.source_host, options.force);
+    try fetchPackage(io, gpa, cache, options.spec, options.source_host, options.force);
 }
 
-pub fn fetchPackage(io: Io, gpa: Allocator, spec: PackageSpec, source: ?SourceHost, was_forced: bool) !void {
+pub fn fetchPackage(io: Io, gpa: Allocator, cache: Cache, spec: PackageSpec, source: ?SourceHost, was_forced: bool) !void {
     var uri_buf: [1024]u8 = undefined;
     const uri = if (source) |sh|
         try makeUri(&uri_buf, spec, sh)
@@ -41,20 +41,22 @@ pub fn fetchPackage(io: Io, gpa: Allocator, spec: PackageSpec, source: ?SourceHo
 
     const pretty_print = Io.File.stdout().isTty(io) catch false;
 
-    const cache_file = try cache.createPackageFile(io, spec.version, spec.slug);
-    defer cache_file.close(io);
-    var io_buf: [2048]u8 = undefined;
-    var cache_file_writer = cache_file.writer(io, &io_buf);
+    var pending = try cache.fileWriter(io, spec.version, spec.slug);
+    errdefer pending.abort(io);
 
-    try fetchRemote(io, gpa, uri, &cache_file_writer.interface, pretty_print);
+    var io_buf: [2048]u8 = undefined;
+    var writer = pending.file.writer(io, &io_buf);
+    try fetchRemote(io, gpa, uri, &writer.interface, pretty_print);
+    try pending.commit(io);
+
     if (was_forced) {
-        try fetchPackageSums(io, gpa, spec.version, pretty_print);
+        try fetchPackageSums(io, gpa, cache, spec.version, pretty_print);
     } else {
-        if (cache.getPackageFile(io, spec.version, cache.hash_file_name)) |f| {
+        if (cache.openPackageFile(io, spec.version, Cache.hash_file_name)) |f| {
             f.close(io);
         } else |err| switch (err) {
             error.FileNotFound => {
-                try fetchPackageSums(io, gpa, spec.version, pretty_print);
+                try fetchPackageSums(io, gpa, cache, spec.version, pretty_print);
             },
             else => {
                 log.err("unable to create {f} hash file {t}", .{ spec.version, err });
@@ -63,14 +65,15 @@ pub fn fetchPackage(io: Io, gpa: Allocator, spec: PackageSpec, source: ?SourceHo
     }
 }
 
-fn fetchPackageSums(io: Io, gpa: Allocator, version: Version, pretty_print: bool) !void {
-    const hash_file = try cache.createPackageFile(io, version, cache.hash_file_name);
-    defer hash_file.close(io);
+fn fetchPackageSums(io: Io, gpa: Allocator, cache: Cache, version: Version, pretty_print: bool) !void {
+    var pending = try cache.fileWriter(io, version, Cache.hash_file_name);
+    errdefer pending.abort(io);
     var iobuf: [2048]u8 = undefined;
-    var hash_file_writer = hash_file.writer(io, &iobuf);
+    var writer = pending.file.writer(io, &iobuf);
     var uri_buf: [1024]u8 = undefined;
     const uri = try hashFileUri(&uri_buf, version);
-    try fetchRemote(io, gpa, uri, &hash_file_writer.interface, pretty_print);
+    try fetchRemote(io, gpa, uri, &writer.interface, pretty_print);
+    try pending.commit(io);
 }
 
 pub fn fetchRemote(io: Io, gpa: Allocator, uri: []const u8, writer: *std.Io.Writer, display_progress: bool) !void {
