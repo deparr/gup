@@ -2,6 +2,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const download_urls = @import("download_urls");
 
+const mem = std.mem;
+const Allocator = mem.Allocator;
+
 const log = std.log.scoped(.config);
 
 const Config = @This();
@@ -9,48 +12,24 @@ const Config = @This();
 pub const ParseError = error{
     InvalidVersion,
     InvalidPackageSpec,
-    MissingHomeVar,
+    InvalidArg,
     MissingRequiredArg,
+    MissingValue,
+    MissingHomeVar,
     UnknownCommand,
     UnknownArg,
-} || std.mem.Allocator.Error;
+} || mem.Allocator.Error;
 
 command: Command,
 verbose: bool,
 dry_run: bool,
 cache_dir: ?[]const u8,
 
-pub fn parse(arena: std.mem.Allocator, environ: *std.process.Environ.Map, cli_args: []const []const u8) ParseError!Config {
-    var config: Config = .initDefault();
-    config.initEnv(environ);
-    const command_idx = config.initCli(cli_args);
-    if (command_idx >= cli_args.len) {
-        return config;
-    }
-
-    const command_str = cli_args[command_idx];
-    const maybe_command = std.meta.stringToEnum(Command.Tag, command_str);
-    if (maybe_command == null) {
-        log.err("Unknown command: {s}, try 'gup --help'", .{command_str});
-        return error.UnknownCommand;
-    }
-    const command_args = cli_args[command_idx + 1 ..];
-    config.command = blk: switch (maybe_command.?) {
-        .help => {
-            if (command_args.len == 0) {
-                break :blk .{ .help = Config.usage };
-            }
-            const command = command_args[0];
-            if (strcmp(command, "install")) break :blk .{ .help = Command.Install.usage };
-            if (strcmp(command, "fetch")) break :blk .{ .help = Command.Fetch.usage };
-            if (strcmp(command, "cache")) break :blk .{ .help = Command.Cache.usage };
-            break :blk .{ .help = Config.usage };
-        },
-        .install => .{ .install = try Command.Install.parse(arena, environ, command_args, &config) },
-        .fetch => .{ .fetch = try Command.Fetch.parse(arena, environ, command_args, &config) },
-        .cache => .{ .cache = try Command.Cache.parse(arena, environ, command_args, &config) },
-    };
-
+pub fn parse(arena: Allocator, env: *std.process.Environ.Map, args: []const []const u8) ParseError!Config {
+    var config = Config.initDefault();
+    config.applyEnv(env);
+    try config.parseCli(arena, env, args);
+    try config.finalize(arena, env);
     return config;
 }
 
@@ -63,49 +42,106 @@ fn initDefault() Config {
     };
 }
 
-fn initEnv(self: *Config, env: *std.process.Environ.Map) void {
+fn applyEnv(self: *Config, env: *std.process.Environ.Map) void {
     if (env.get("GUP_VERBOSE")) |verbose| {
         self.verbose = readBoolOption(verbose);
     }
     if (env.get("GUP_DRY_RUN")) |dry_run| {
         self.dry_run = readBoolOption(dry_run);
     }
+    if (env.get("GUP_CACHE_DIR")) |cache_dir| {
+        self.cache_dir = cache_dir;
+    }
 }
 
-fn initCli(self: *Config, args: []const []const u8) usize {
-    const command_index = for (0.., args) |i, arg| {
-        const kind = argKind(arg);
-        const key = switch (kind) {
-            .short => arg[1..],
-            .long => arg[2..],
-            .positional => break i,
-        };
+fn parseCli(self: *Config, arena: Allocator, env: *std.process.Environ.Map, args: []const []const u8) !void {
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const parsed = parseArg(args[i]);
+        switch (parsed) {
+            .positional => |cmd| {
+                const tag = std.meta.stringToEnum(Command.Tag, cmd) orelse {
+                    log.err("Unknown command: {s}, try 'gup help'", .{cmd});
+                    return error.UnknownCommand;
+                };
 
-        // var pair_it = std.mem.tokenizeScalar(u8, maybe_pair, '=');
-        // const key, const value = .{ pair_it.next().?, pair_it.rest() };
-
-        if (strcmp(key, "verbose") or strcmp(key, "V")) {
-            self.verbose = true;
-        } else if (strcmp(key, "dry-run") or strcmp(key, "n")) {
-            self.dry_run = true;
-        } else if (strcmp(key, "help") or strcmp(key, "h")) {
-            self.command = .{ .help = Config.usage };
-            break args.len;
+                const command_args = args[i + 1 ..];
+                self.command = switch (tag) {
+                    .help => .{ .help = commandHelp(command_args) },
+                    .install => .{ .install = try Install.parse(env, command_args, self) },
+                    .fetch => .{ .fetch = try Fetch.parse(env, command_args, self) },
+                    .cache => .{ .cache = try Cache.parse(arena, env, command_args, self) },
+                };
+                // assume sub command finishes parsing args
+                return;
+            },
+            .option => |opt| {
+                if (try self.applyOpt(opt, args, &i)) continue;
+                unknownArgLog(opt.raw, "gup");
+                return error.UnknownArg;
+            },
         }
-    } else args.len;
-    return command_index;
+    }
+}
+
+fn finalize(self: *Config, arena: Allocator, env: *std.process.Environ.Map) !void {
+    if (self.cache_dir) |cache_dir| {
+        self.cache_dir = try expandHome(arena, env, cache_dir);
+    }
+    switch (self.command) {
+        .install => |*install| {
+            install.dir = try expandHome(arena, env, install.dir);
+            switch (install.install_source) {
+                .local => |p| install.install_source = .{ .local = try expandHome(arena, env, p) },
+                .remote => {},
+            }
+        },
+        .cache, .fetch, .help => {},
+    }
+}
+
+fn commandHelp(args: []const []const u8) []const u8 {
+    for (args) |arg| {
+        if (argKind(arg) != .positional) continue;
+        if (strcmp(arg, "install")) return Install.usage;
+        if (strcmp(arg, "fetch")) return Fetch.usage;
+        if (strcmp(arg, "cache")) return Cache.usage;
+    }
+    return Config.usage;
+}
+
+fn applyOpt(self: *Config, opt: Opt, args: []const []const u8, i: *usize) !bool {
+    if (opt.isKey("verbose", "V")) {
+        self.verbose = opt.boolValue();
+        return true;
+    }
+    if (opt.isKey("dry-run", "n")) {
+        self.dry_run = opt.boolValue();
+        return true;
+    }
+    if (opt.isKey("help", "h")) {
+        self.command = .{ .help = Config.usage };
+        return true;
+    }
+    if (opt.isKey("cache", "C")) {
+        self.cache_dir = try opt.strValue(args, i);
+        return true;
+    }
+
+    return false;
 }
 
 pub const usage = std.fmt.comptimePrint(
     \\Usage: gup [OPTIONS] COMMAND [COMMAND_OPTIONS]
     \\
     \\options:
-    \\   --verbose, -V  Be more verbose
-    \\   --dry-run, -n  Print actions that would be taken, but do not take them
+    \\   --verbose,      -V  Be more verbose
+    \\   --dry-run,      -n  Print actions that would be taken, but do not take them
+    \\   --cache=[STR],  -C  Override the default package cache directory
     \\
     \\commands:
     \\  help     Print this menu and command options
-    \\  install  Unpack a godot package on this machine, fetching it if needed
+    \\  install  Unpack a godot package onto this machine, fetching it if needed
     \\  fetch    Fetch a godot package and store it in the package cache
     \\  cache    Manage the gup package cache
     \\
@@ -127,349 +163,315 @@ pub const Command = union(Tag) {
         help,
         cache,
     };
+};
 
-    pub const Install = struct {
-        spec: PackageSpec,
-        install_source: Location,
-        dir: []const u8,
-        link_name: []const u8,
-        self_contained: bool,
-        setup_links: bool,
-        disallow_fetch: bool,
-        force_fetch: bool,
+pub const Install = struct {
+    spec: PackageSpec,
+    install_source: Location,
+    dir: []const u8,
+    link_name: []const u8,
+    self_contained: bool,
+    setup_links: bool,
+    disallow_fetch: bool,
+    force_fetch: bool,
 
-        pub const Location = union(enum) {
-            local: []const u8,
-            remote: void,
+    pub const Location = union(enum) {
+        local: []const u8,
+        remote: void,
+    };
+
+    fn parse(env: *std.process.Environ.Map, args: []const []const u8, global: *Config) !Install {
+        var install = Install.initDefault();
+        install.applyEnv(env);
+
+        var seen_version = false;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            switch (parseArg(args[i])) {
+                .positional => |arg| {
+                    if (seen_version) {
+                        log.warn("ignoring extra positional arg: {s}", .{arg});
+                    } else {
+                        seen_version = true;
+                        install.spec.version = try Version.parse(arg);
+                    }
+                },
+                .option => |opt| {
+                    if (try global.applyOpt(opt, args, &i)) continue;
+                    if (try install.spec.applyOpt(opt, args, &i)) continue;
+                    if (try install.applyOpt(opt, args, &i)) continue;
+                    unknownArgLog(opt.raw, "install");
+                    return error.UnknownArg;
+                },
+            }
+        }
+
+        if (install.spec.version.equal(.empty)) {
+            requiredArgLog("VERSION", "install");
+            return error.MissingRequiredArg;
+        }
+
+        try install.spec.setSlug();
+        return install;
+    }
+
+    fn initDefault() Install {
+        return .{
+            .spec = .default,
+            .install_source = .{ .remote = {} },
+            .dir = if (builtin.target.os.tag == .windows) "~/Appdata/local/gup" else "~/.local/bin",
+            .link_name = "godot",
+            .setup_links = true,
+            .self_contained = false,
+            .disallow_fetch = false,
+            .force_fetch = false,
         };
+    }
 
-        fn parse(arena: std.mem.Allocator, env: *std.process.Environ.Map, cli_args: []const []const u8, core: *Config) !Install {
-            var install = Install.initDefault();
-            install.initEnv(env);
-            try install.initCli(cli_args, core);
+    fn applyEnv(self: *Install, env: *std.process.Environ.Map) void {
+        self.spec.applyEnv(env);
+        if (env.get("GUP_INSTALL_DIR")) |install_dir| {
+            self.dir = install_dir;
+        }
+        if (env.get("GUP_LINK_NAME")) |link_name| {
+            self.link_name = link_name;
+        }
+        if (env.get("GUP_SETUP_LINKS")) |setup_links| {
+            self.setup_links = readBoolOption(setup_links);
+        }
+        if (env.get("GUP_SELF_CONTAINED")) |self_contained| {
+            self.self_contained = readBoolOption(self_contained);
+        }
+        if (env.get("GUP_DISALLOW_FETCH")) |disallow_fetch| {
+            self.disallow_fetch = readBoolOption(disallow_fetch);
+        }
+        if (env.get("GUP_FORCE_FETCH")) |force_fetch| {
+            self.force_fetch = readBoolOption(force_fetch);
+        }
+    }
 
-            if (install.spec.version.equal(.empty)) {
-                requiredArgLog("VERSION", "install");
-                return error.MissingRequiredArg;
-            }
-
-            try install.spec.setSlug();
-            install.dir = try expandHome(install.dir, arena, env);
-            switch (install.install_source) {
-                .local => |path| install.install_source = .{ .local = try expandHome(path, arena, env) },
-                else => {},
-            }
-
-            return install;
+    fn applyOpt(self: *Install, opt: Opt, args: []const []const u8, i: *usize) !bool {
+        if (opt.isKey("dir", "d")) {
+            self.dir = try opt.strValue(args, i);
+            return true;
+        }
+        if (opt.isKey("setup-links", "l")) {
+            self.setup_links = opt.boolValue();
+            return true;
+        }
+        if (opt.isKey("link-name", "o")) {
+            self.link_name = try opt.strValue(args, i);
+            return true;
+        }
+        if (opt.isKey("from-zip", "z")) {
+            self.install_source = .{ .local = try opt.strValue(args, i) };
+            return true;
+        }
+        if (opt.isKey("self-contained", "S")) {
+            self.self_contained = opt.boolValue();
+            return true;
+        }
+        if (opt.isKey("disallow-fetch", "d")) {
+            self.disallow_fetch = opt.boolValue();
+            return true;
+        }
+        if (opt.isKey("force-fetch", "f")) {
+            self.force_fetch = opt.boolValue();
+            return true;
         }
 
-        fn initDefault() Install {
-            return .{
-                .spec = .default,
-                .install_source = .{ .remote = {} },
-                .dir = if (builtin.target.os.tag == .windows) "~/Appdata/local/gup" else "~/.local/bin",
-                .link_name = "godot",
-                .setup_links = true,
-                .self_contained = false,
-                .disallow_fetch = false,
-                .force_fetch = false,
-            };
-        }
+        return false;
+    }
 
-        fn initEnv(self: *Install, env: *std.process.Environ.Map) void {
-            self.spec.initEnv(env);
-            if (env.get("GUP_INSTALL_DIR")) |install_dir| {
-                self.dir = install_dir;
-            }
-            if (env.get("GUP_LINK_NAME")) |link_name| {
-                self.link_name = link_name;
-            }
-            if (env.get("GUP_SETUP_LINKS")) |setup_links| {
-                self.setup_links = readBoolOption(setup_links);
-            }
-            if (env.get("GUP_SELF_CONTAINED")) |self_contained| {
-                self.self_contained = readBoolOption(self_contained);
-            }
-            if (env.get("GUP_DISALLOW_FETCH")) |disallow_fetch| {
-                self.disallow_fetch = readBoolOption(disallow_fetch);
-            }
-            if (env.get("GUP_FORCE_FETCH")) |force_fetch| {
-                self.force_fetch = readBoolOption(force_fetch);
-            }
-        }
+    pub const usage =
+        \\Usage: gup install VERSION [OPTIONS]
+        \\
+        \\VERSION is a semantic version optionally followed by a tag:
+        \\  4.7.1 OR 4.7.1-stable OR 4.8-dev3
+        \\
+        \\options:
+        \\  --platform=[V],       -p  Specify a platform [windows, linux, macos, web, android, horizon, pico] (host)
+        \\  --arch=[V],           -a  Specify an architecture [x64, x32, arm64, arm32, universal] (host)
+        \\  --script=[V],         -s  Specify script support [gdscript*, dotnet]
+        \\  --dir=[STR],          -d  Specify install location (win: ~/AppData/Local/gup, else: ~/.local/bin)
+        \\  --setup-links=[BOOL], -l  Create symlinks to installed binaries
+        \\  --link-name=[STR],    -o  Base name for symlinks when using --setup-links
+        \\  --from-zip=[STR],     -z  Unpack a zip at [STR] instead of using gup's cache
+        \\  --self-contained,     -S  Install godot in self-contained mode
+        \\  --disallow-fetch,     -D  Disallow fetching from remote if specified package is missing from the cache (false)
+        \\  --force-fetch,        -f  Always attempt to fetch from remote, regardless of cache state
+        \\
+    ;
+};
 
-        fn initCli(self: *Install, args: []const []const u8, core: *Config) !void {
-            var found_version_arg = false;
-            for (args) |arg| {
-                const kind = argKind(arg);
-                const maybe_pair = switch (kind) {
-                    .short => arg[1..],
-                    .long => arg[2..],
-                    .positional => {
-                        if (found_version_arg) {
-                            log.warn("ignoring extra positional arg: {s}", .{arg});
-                        } else {
-                            found_version_arg = true;
-                            self.spec.version = try .parse(arg);
-                        }
-                        continue;
-                    },
-                };
+pub const Cache = struct {
+    sub_command: SubCommand,
+    versions: ?[]Version,
 
-                var pair_it = std.mem.tokenizeScalar(u8, maybe_pair, '=');
-                const key, const value = .{ pair_it.next().?, pair_it.rest() };
+    fn parse(arena: std.mem.Allocator, env: *std.process.Environ.Map, args: []const []const u8, global: *Config) !Cache {
+        var cache = Cache.initDefault();
+        cache.applyEnv(env);
 
-                if (strcmp(key, "platform") or strcmp(key, "p")) {
-                    if (std.meta.stringToEnum(Platform, value)) |platform| {
-                        self.spec.platform = platform;
-                    } else {
-                        log.warn("ignoring invalid platform: {s}", .{value});
-                    }
-                } else if (strcmp(key, "arch") or strcmp(key, "a")) {
-                    if (std.meta.stringToEnum(Arch, value)) |arch| {
-                        self.spec.arch = arch;
-                    } else {
-                        log.warn("ignoring invalid arch: {s}", .{value});
-                    }
-                } else if (strcmp(key, "script") or strcmp(key, "s")) {
-                    if (std.meta.stringToEnum(Script, value)) |script| {
-                        self.spec.script = script;
-                    } else {
-                        log.err("ignoring invalid script: {s}", .{value});
-                    }
-                } else if (strcmp(key, "link-name") or strcmp(key, "o")) {
-                    self.link_name = value;
-                } else if (strcmp(key, "dir") or strcmp(key, "d")) {
-                    self.dir = value;
-                } else if (strcmp(key, "from-zip") or strcmp(key, "z")) {
-                    self.install_source = .{ .local = value };
-                } else if (strcmp(key, "setup-links") or strcmp(key, "l")) {
-                    self.setup_links = readBoolOption(value);
-                } else if (strcmp(key, "self-contained") or strcmp(key, "S")) {
-                    self.self_contained = true;
-                } else if (strcmp(key, "disallow-fetch") or strcmp(key, "D")) {
-                    self.disallow_fetch = true;
-                } else if (strcmp(key, "force-fetch") or strcmp(key, "f")) {
-                    self.force_fetch = true;
-                } else if (strcmp(key, "dry-run") or strcmp(key, "n")) {
-                    core.dry_run = true;
-                } else {
-                    unknownArgLog(arg, "install");
-                    return error.UnknownArg;
-                }
-            }
-        }
-
-        pub const usage =
-            \\Usage: gup install VERSION [OPTIONS]
-            \\
-            \\VERSION is a semantic version optionally followed by a tag:
-            \\  4.7.1 OR 4.7.1-stable OR 4.8-dev3
-            \\
-            \\options:
-            \\  --platform=[V],       -p  Specify a platform [windows, linux, macos, web, android, horizon, pico] (host)
-            \\  --arch=[V],           -a  Specify an architecture [x64, x32, arm64, arm32, universal] (host)
-            \\  --script=[V],         -s  Specify script support [gdscript*, dotnet]
-            \\  --dir=[STR],          -d  Specify install location (win: ~/AppData/Local/gup, else: ~/.local/bin)
-            \\  --setup-links=[BOOL], -l  Create symlinks to installed binaries
-            \\  --link-name=[STR],    -o  Base name for symlinks when using --setup-links
-            \\  --from-zip=[STR],     -z  Unpack a zip at [STR] instead of using gup's cache
-            \\  --self-contained,     -S  Install godot in self-contained mode
-            \\  --disallow-fetch,     -D  Disallow fetching from remote if specified package is missing from the cache (false)
-            \\  --force-fetch,        -f  Always attempt to fetch from remote, regardless of cache state
-            \\  --dry-run,            -n  Print actions that would be taken, but do not take them
-            \\
-        ;
-    };
-
-    pub const Cache = struct {
-        sub_command: SubCommand,
-        versions: ?[]Version,
-
-        fn parse(arena: std.mem.Allocator, env: *std.process.Environ.Map, args: []const []const u8, core: *Config) !Cache {
-            var cache = Cache.initDefault();
-            cache.initEnv(env);
-            try cache.initCli(arena, args, core);
-            return cache;
-        }
-
-        fn initDefault() Cache {
-            return .{ .sub_command = .list, .versions = null };
-        }
-
-        fn initEnv(self: *Cache, env: *std.process.Environ.Map) void {
-            _ = self;
-            _ = env;
-        }
-
-        fn initCli(self: *Cache, arena: std.mem.Allocator, args: []const []const u8, core: *Config) !void {
-            var versions = std.ArrayList(Version).empty;
-            for (args, 0..) |arg, i| {
-                const kind = argKind(arg);
-                const maybe_pair = switch (kind) {
-                    .short => arg[1..],
-                    .long => arg[2..],
-                    .positional => {
-                        if (i == 0) {
-                            if (std.meta.stringToEnum(SubCommand, arg)) |sc| {
-                                self.sub_command = sc;
-                                continue;
-                            }
-                        }
-                        const version = Version.parse(arg) catch {
-                            log.err("Unable to parse arg as version: '{s}'", .{arg});
-                            return error.InvalidVersion;
+        var versions = std.ArrayList(Version).empty;
+        var seen_sub_cmd = false;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            switch (parseArg(args[i])) {
+                .positional => |arg| {
+                    if (!seen_sub_cmd) {
+                        cache.sub_command = std.meta.stringToEnum(SubCommand, arg) orelse {
+                            log.err("Unknown sub-command {s} try 'gup help cache'", .{arg});
+                            return error.UnknownCommand;
                         };
-                        try versions.append(arena, version);
+                        seen_sub_cmd = true;
                         continue;
-                    },
-                };
+                    }
 
-                var pair_it = std.mem.tokenizeScalar(u8, maybe_pair, '=');
-                const key, const value = .{ pair_it.next().?, pair_it.rest() };
-
-                if (strcmp(key, "dir") or strcmp(key, "d")) {
-                    core.cache_dir = value;
-                } else if (strcmp(key, "dry-run") or strcmp(key, "n")) {
-                    core.dry_run = true;
-                } else {
-                    unknownArgLog(arg, "cache");
+                    const version = Version.parse(arg) catch {
+                        log.err("Unable to parse arg as version: '{s}'", .{arg});
+                        return error.InvalidVersion;
+                    };
+                    try versions.append(arena, version);
+                },
+                .option => |opt| {
+                    if (try global.applyOpt(opt, args, &i)) continue;
+                    if (try cache.applyOpt(opt, args, &i)) continue;
+                    unknownArgLog(opt.raw, "cache");
                     return error.UnknownArg;
-                }
+                },
             }
-            if (versions.items.len > 0)
-                self.versions = try versions.toOwnedSlice(arena);
         }
 
-        pub const usage =
-            \\Usage: gup cache [OPTIONS] [COMMAND] [VERSIONS]
-            \\
-            \\VERSIONS are semantic versions optionally followed by a tag:
-            \\  4.7.1 OR 4.7.1-stable OR 4.8-dev3
-            \\
-            \\options: 
-            \\  --dir=[STR], -d  Use [STR] as the cache root directory
-            \\  --dry-run,   -n  Print actions that would be taken, but do not take them
-            \\
-            \\commands:
-            \\  list*  Print cache tree and disk usage
-            \\  clean  Remove cache tree
-            \\
-        ;
+        if (versions.items.len > 0)
+            cache.versions = try versions.toOwnedSlice(arena);
 
-        pub const SubCommand = enum { list, clean };
-    };
+        return cache;
+    }
 
-    pub const Fetch = struct {
-        spec: PackageSpec,
-        source_host: SourceHost,
-        force: bool,
+    fn initDefault() Cache {
+        return .{ .sub_command = .list, .versions = null };
+    }
 
-        fn parse(arena: std.mem.Allocator, env: *std.process.Environ.Map, args: []const []const u8, core: *Config) !Fetch {
-            _ = arena;
+    fn applyEnv(self: *Cache, env: *std.process.Environ.Map) void {
+        _ = self;
+        _ = env;
+    }
 
-            var fetch = Fetch.initDefault();
-            fetch.initEnv(env);
-            try fetch.initCli(args, core);
+    fn applyOpt(self: *Cache, opt: Opt, args: []const []const u8, i: *usize) !bool {
+        _ = self;
+        _ = opt;
+        _ = args;
+        _ = i;
+        return false;
+    }
 
-            if (fetch.spec.version.equal(.empty)) {
-                requiredArgLog("VERSION", "fetch");
-                return error.MissingRequiredArg;
+    pub const usage =
+        \\Usage: gup cache [OPTIONS] [COMMAND] [VERSIONS]
+        \\
+        \\VERSIONS are semantic versions optionally followed by a tag:
+        \\  4.7.1 OR 4.7.1-stable OR 4.8-dev3
+        \\
+        \\commands:
+        \\  list*  Print cache tree and disk usage
+        \\  clean  Remove cache tree
+        \\
+    ;
+
+    pub const SubCommand = enum { list, clean };
+};
+
+pub const Fetch = struct {
+    spec: PackageSpec,
+    source_host: SourceHost,
+    force: bool,
+
+    fn parse(env: *std.process.Environ.Map, args: []const []const u8, global: *Config) !Fetch {
+        var fetch = Fetch.initDefault();
+        fetch.applyEnv(env);
+
+        var seen_version = false;
+        var i: usize = 0;
+        while (i < args.len) : (i += 1) {
+            switch (parseArg(args[i])) {
+                .positional => |arg| {
+                    if (seen_version) {
+                        log.warn("ignoring extra positional arg: {s}", .{arg});
+                    } else {
+                        seen_version = true;
+                        fetch.spec.version = try Version.parse(arg);
+                    }
+                },
+                .option => |opt| {
+                    if (try global.applyOpt(opt, args, &i)) continue;
+                    if (try fetch.spec.applyOpt(opt, args, &i)) continue;
+                    if (try fetch.applyOpt(opt, args, &i)) continue;
+                    unknownArgLog(opt.raw, "fetch");
+                    return error.UnknownArg;
+                },
             }
-
-            try fetch.spec.setSlug();
-
-            return fetch;
         }
 
-        fn initDefault() Fetch {
-            return .{
-                .spec = .default,
-                .source_host = .github,
-                .force = false,
+        if (fetch.spec.version.equal(.empty)) {
+            requiredArgLog("VERSION", "fetch");
+            return error.MissingRequiredArg;
+        }
+        try fetch.spec.setSlug();
+
+        return fetch;
+    }
+
+    fn initDefault() Fetch {
+        return .{
+            .spec = .default,
+            .source_host = .github,
+            .force = false,
+        };
+    }
+
+    fn applyEnv(self: *Fetch, env: *std.process.Environ.Map) void {
+        self.spec.applyEnv(env);
+        if (env.get("GUP_SOURCE_HOST")) |sh_str| {
+            if (enumFromEnv(SourceHost, "GUP_SOURCE_HOST", sh_str)) |sh| {
+                self.source_host = sh;
+            }
+        }
+
+        if (env.get("GUP_FORCE_FETCH")) |force| {
+            self.force = readBoolOption(force);
+        }
+    }
+
+    fn applyOpt(self: *Fetch, opt: Opt, args: []const []const u8, i: *usize) !bool {
+        if (opt.isKey("force", "f")) {
+            self.force = opt.boolValue();
+            return true;
+        }
+
+        if (opt.isKey("source", "u")) {
+            self.source_host = try opt.enumValue(SourceHost, args, i) orelse {
+                log.err("cannot parse '{s}' as SourceHost", .{args[i.*]});
+                return error.InvalidArg;
             };
+            return true;
         }
 
-        fn initEnv(self: *Fetch, env: *std.process.Environ.Map) void {
-            self.spec.initEnv(env);
-            if (env.get("GUP_SOURCE_HOST")) |sh_str| {
-                if (enumFromEnv(SourceHost, "GUP_SOURCE_HOST", sh_str)) |sh| {
-                    self.source_host = sh;
-                }
-            }
+        return false;
+    }
 
-            if (env.get("GUP_FORCE_FETCH")) |force| {
-                self.force = readBoolOption(force);
-            }
-        }
-
-        fn initCli(self: *Fetch, args: []const []const u8, core: *Config) !void {
-            var found_version_arg = false;
-            for (args) |arg| {
-                const kind = argKind(arg);
-                const maybe_pair = switch (kind) {
-                    .short => arg[1..],
-                    .long => arg[2..],
-                    .positional => {
-                        if (found_version_arg) {
-                            log.warn("ignoring extra positional arg: {s}", .{arg});
-                        } else {
-                            found_version_arg = true;
-                            self.spec.version = try .parse(arg);
-                        }
-                        continue;
-                    },
-                };
-
-                var pair_it = std.mem.tokenizeScalar(u8, maybe_pair, '=');
-                const key, const value = .{ pair_it.next().?, pair_it.rest() };
-
-                if (strcmp(key, "platform") or strcmp(key, "p")) {
-                    if (std.meta.stringToEnum(Platform, value)) |platform| {
-                        self.spec.platform = platform;
-                    } else {
-                        log.warn("ignoring invalid platform: {s}", .{value});
-                    }
-                } else if (strcmp(key, "arch") or strcmp(key, "a")) {
-                    if (std.meta.stringToEnum(Arch, value)) |arch| {
-                        self.spec.arch = arch;
-                    } else {
-                        log.warn("ignoring invalid arch: {s}", .{value});
-                    }
-                } else if (strcmp(key, "script") or strcmp(key, "s")) {
-                    if (std.meta.stringToEnum(Script, value)) |script| {
-                        self.spec.script = script;
-                    } else {
-                        log.err("ignoring invalid script: {s}", .{value});
-                    }
-                } else if (strcmp(key, "force") or strcmp(key, "f")) {
-                    self.force = true;
-                } else if (strcmp(key, "dry-run") or strcmp(key, "n")) {
-                    core.dry_run = true;
-                } else {
-                    unknownArgLog(arg, "fetch");
-                    return error.UnknownArg;
-                }
-            }
-        }
-
-        pub const usage =
-            \\Usage: gup fetch VERSION [OPTIONS]
-            \\
-            \\VERSION is a semantic version optionally followed by a tag:
-            \\  gup install 4.7.1 OR gup install 4.8-dev3
-            \\
-            \\options:
-            \\  --platform=[V], -p  Specify a platform [windows, linux, macos, web, android, horizon, pico] (host)
-            \\  --arch=[V],     -a  Specify an architecture [x64, x32, arm64, arm32, universal] (host)
-            \\  --script=[V],   -s  Specify script support [gdscript*, dotnet]
-            \\  --source=[V]    -u  Which source to download packages from [github*, godotorg]
-            \\  --cache=[STR],  -d  Use [STR] as the gup cache dir
-            \\  --force,        -f  Always fetch and overwrite any cached packages
-            \\  --dry-run,      -n  Print actions that would be taken, but do not take them
-            \\
-        ;
-    };
+    pub const usage =
+        \\Usage: gup fetch VERSION [OPTIONS]
+        \\
+        \\VERSION is a semantic version optionally followed by a tag:
+        \\  gup install 4.7.1 OR gup install 4.8-dev3
+        \\
+        \\options:
+        \\  --platform=[V], -p  Specify a platform [windows, linux, macos, web, android, horizon, pico] (host)
+        \\  --arch=[V],     -a  Specify an architecture [x64, x32, arm64, arm32, universal] (host)
+        \\  --script=[V],   -s  Specify script support [gdscript*, dotnet]
+        \\  --source=[V]    -u  Which source to download packages from [github*, godotorg]
+        \\  --force,        -f  Always fetch and overwrite any cached packages
+        \\
+    ;
 };
 
 pub const PackageSpec = struct {
@@ -498,7 +500,7 @@ pub const PackageSpec = struct {
         .slug = "",
     };
 
-    fn initEnv(self: *PackageSpec, env: *std.process.Environ.Map) void {
+    fn applyEnv(self: *PackageSpec, env: *std.process.Environ.Map) void {
         if (env.get("GUP_VERSION")) |version_str| {
             if (Version.parse(version_str)) |version| {
                 self.version = version;
@@ -521,6 +523,31 @@ pub const PackageSpec = struct {
                 self.script = script;
             }
         }
+    }
+
+    fn applyOpt(self: *PackageSpec, opt: Opt, args: []const []const u8, i: *usize) !bool {
+        if (opt.isKey("platform", "p")) {
+            self.platform = try opt.enumValue(Platform, args, i) orelse {
+                log.err("cannot parse '{s}' as Platform", .{args[i.*]});
+                return error.InvalidArg;
+            };
+            return true;
+        }
+        if (opt.isKey("arch", "a")) {
+            self.arch = try opt.enumValue(Arch, args, i) orelse {
+                log.err("cannot parse '{s}' as Arch", .{args[i.*]});
+                return error.InvalidArg;
+            };
+            return true;
+        }
+        if (opt.isKey("script", "s")) {
+            self.script = try opt.enumValue(Script, args, i) orelse {
+                log.err("cannot parse '{s}' as Script", .{args[i.*]});
+                return error.InvalidArg;
+            };
+            return true;
+        }
+        return false;
     }
 
     fn setSlug(self: *PackageSpec) !void {
@@ -634,12 +661,31 @@ pub const Version = struct {
             flavor = str[dash + 1 ..];
             nums = str[0..dash];
         }
-        if (flavor.len == 0) return error.InvalidVersion;
+        if (flavor.len == 0) {
+            log.err("expected flavor after '-' in version string", .{});
+            return error.InvalidVersion;
+        }
+
         var it = std.mem.splitScalar(u8, nums, '.');
-        return Version{
-            .major = try parseNum(it.first()) orelse return error.InvalidVersion,
-            .minor = try parseNum(it.next()) orelse return error.InvalidVersion,
-            .patch = try parseNum(it.next()),
+        const major = try parseNum(it.first()) orelse {
+            log.err("missing major version number in version string", .{});
+            return error.InvalidVersion;
+        };
+        const minor = try parseNum(it.next()) orelse {
+            log.err("missing minor version number in version string", .{});
+            return error.InvalidVersion;
+        };
+        const patch = try parseNum(it.next());
+
+        if (patch != null and it.peek() != null) {
+            log.err("trailing number segments in version string", .{});
+            return error.InvalidVersion;
+        }
+
+        return .{
+            .major = major,
+            .minor = minor,
+            .patch = patch,
             .flavor = flavor,
         };
     }
@@ -673,6 +719,60 @@ pub const Version = struct {
     }
 };
 
+const Opt = struct {
+    raw: []const u8,
+    key: []const u8,
+    value: ?[]const u8,
+
+    fn boolValue(self: Opt) bool {
+        return if (self.value) |v| readBoolOption(v) else true;
+    }
+
+    fn strValue(self: Opt, args: []const []const u8, i: *usize) ![]const u8 {
+        if (self.value) |v| return v;
+        i.* += 1;
+        if (i.* >= args.len or argKind(args[i.*]) != .positional) return error.MissingValue;
+        return args[i.*];
+    }
+
+    fn enumValue(self: Opt, Tag: type, args: []const []const u8, i: *usize) !?Tag {
+        if (self.value) |v|
+            return std.meta.stringToEnum(Tag, v);
+        i.* += 1;
+        if (i.* >= args.len or argKind(args[i.*]) != .positional) return error.MissingValue;
+        return std.meta.stringToEnum(Tag, args[i.*]);
+    }
+
+    fn isKey(self: Opt, long: []const u8, short: []const u8) bool {
+        return strcmp(self.key, long) or strcmp(self.key, short);
+    }
+};
+
+const Arg = union(enum) {
+    positional: []const u8,
+    option: Opt,
+};
+
+fn parseArg(arg: []const u8) Arg {
+    return switch (argKind(arg)) {
+        .positional => .{ .positional = arg },
+        .short => .{ .option = splitKeyValue(arg, arg[1..]) },
+        .long => .{ .option = splitKeyValue(arg, arg[2..]) },
+    };
+}
+
+fn argKind(arg: []const u8) enum { short, long, positional } {
+    if (mem.startsWith(u8, arg, "--")) return .long;
+    if (mem.startsWith(u8, arg, "-")) return .short;
+    return .positional;
+}
+
+fn splitKeyValue(raw: []const u8, maybe_pair: []const u8) Opt {
+    const eq = mem.findScalar(u8, maybe_pair, '=') orelse
+        return .{ .raw = raw, .key = maybe_pair, .value = null };
+    return .{ .raw = raw, .key = maybe_pair[0..eq], .value = maybe_pair[eq + 1 ..] };
+}
+
 fn enumFromEnv(Tag: type, env_key: []const u8, env_value: []const u8) ?Tag {
     if (std.meta.stringToEnum(Tag, env_value)) |value| {
         return value;
@@ -681,23 +781,13 @@ fn enumFromEnv(Tag: type, env_key: []const u8, env_value: []const u8) ?Tag {
     return null;
 }
 
-fn argKind(arg: []const u8) enum { short, long, positional } {
-    if (std.mem.startsWith(u8, arg, "--")) return .long;
-    if (std.mem.startsWith(u8, arg, "-")) return .short;
-    return .positional;
-}
-
-fn strcmp(a: []const u8, b: []const u8) bool {
-    return std.mem.eql(u8, a, b);
-}
-
 fn readBoolOption(value: []const u8) bool {
     return strcmp(value, "1") or
         std.ascii.eqlIgnoreCase(value, "yes") or
         std.ascii.eqlIgnoreCase(value, "true");
 }
 
-fn expandHome(path: []const u8, arena: std.mem.Allocator, environ: *std.process.Environ.Map) ![]const u8 {
+fn expandHome(arena: std.mem.Allocator, environ: *std.process.Environ.Map, path: []const u8) ![]const u8 {
     if (std.fs.path.isAbsolute(path) or path.len < 1 or path[0] != '~') {
         return path;
     }
@@ -708,6 +798,10 @@ fn expandHome(path: []const u8, arena: std.mem.Allocator, environ: *std.process.
     } orelse return error.MissingHomeVar;
 
     return std.fs.path.join(arena, &.{ home, path[1..] });
+}
+
+fn strcmp(a: []const u8, b: []const u8) bool {
+    return mem.eql(u8, a, b);
 }
 
 fn requiredArgLog(arg: []const u8, command: []const u8) void {

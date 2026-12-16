@@ -8,7 +8,7 @@ const Cache = @This();
 const Io = std.Io;
 const PackageSpec = Config.PackageSpec;
 const Version = Config.Version;
-const CacheCommand = Config.Command.Cache;
+const CacheCommand = Config.Cache;
 const path = std.fs.path;
 const Sha512 = std.crypto.hash.sha2.Sha512;
 

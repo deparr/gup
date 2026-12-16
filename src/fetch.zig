@@ -9,7 +9,7 @@ const Allocator = std.mem.Allocator;
 const PackageSpec = Config.PackageSpec;
 const SourceHost = Config.SourceHost;
 const Version = Config.Version;
-const FetchOptions = Config.Command.Fetch;
+const FetchOptions = Config.Fetch;
 
 const log = std.log.scoped(.fetch);
 

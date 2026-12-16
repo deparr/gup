@@ -24,12 +24,14 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const args = try init.minimal.args.toSlice(arena);
-    const config = Config.parse(arena, environ, args[1..]) catch |err| switch (err) {
-        Config.ParseError.UnknownArg, Config.ParseError.UnknownCommand => {
-            log.info("try 'gup help [COMMAND]' for more info", .{});
-            std.process.exit(1);
-        },
-        else => return err,
+    const config = Config.parse(arena, environ, args[1..]) catch |err| {
+        switch (err) {
+            error.UnknownArg, error.UnknownCommand, error.InvalidArg => {
+                log.info("try 'gup help [COMMAND]' for more info", .{});
+            },
+            else => log.err("{t}", .{err}),
+        }
+        std.process.exit(1);
     };
 
     if (config.command == .help) {

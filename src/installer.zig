@@ -9,7 +9,7 @@ const mem = std.mem;
 const path = std.fs.path;
 const Allocator = std.mem.Allocator;
 const log = std.log.scoped(.install);
-const InstallOptions = Config.Command.Install;
+const InstallOptions = Config.Install;
 
 pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOptions, verbose: bool, dry_run: bool) !void {
     if (dry_run) {
