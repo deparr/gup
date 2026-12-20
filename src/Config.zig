@@ -279,7 +279,7 @@ pub const Install = struct {
             self.self_contained = opt.boolValue();
             return true;
         }
-        if (opt.isKey("disallow-fetch", "d")) {
+        if (opt.isKey("disallow-fetch", "D")) {
             self.disallow_fetch = opt.boolValue();
             return true;
         }
