@@ -246,6 +246,7 @@ fn list(self: Cache, io: Io, versions: ?[]Version) !void {
                 log.warn("stray file in cache root: {s}", .{entry.name});
                 continue;
             }
+            _ = Version.parse(entry.name) catch continue;
             root_total += try self.listDir(io, writer, entry.name);
         }
     }
@@ -313,6 +314,10 @@ fn clean(self: Cache, io: Io, versions: ?[]Version, verbose: bool, dry_run: bool
             log.warn("stray file in cache root: {s}", .{entry.name});
             continue;
         }
+        _ = Version.parse(entry.name) catch {
+            log.warn("unrecognized version in cache: {s}/", .{entry.name});
+            continue;
+        };
         try self.cleanDir(io, entry.name, verbose, dry_run);
     }
 }
