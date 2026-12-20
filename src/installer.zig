@@ -75,29 +75,47 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
         extracted.deinit(gpa);
     }
     {
+        var error_count: u32 = 0;
         var filename_buf: [512]u8 = undefined;
         var iter = try std.zip.Iterator.init(&zip_reader);
         while (try iter.next()) |entry| {
-            entry.extract(&zip_reader, .{}, &filename_buf, dest_dir) catch |err| switch (err) {
-                error.PathAlreadyExists => {
-                    const name = filename_buf[0..entry.filename_len];
-                    if (verbose) log.info("{s} already exists, skipping", .{name});
-                    if (name.len > 0 and name[name.len - 1] != '/')
-                        try extracted.append(gpa, try gpa.dupe(u8, name));
-                    continue;
-                },
-                else => {
-                    log.err("while extracting: {t}", .{err});
-                    continue;
-                },
+            entry.extract(&zip_reader, .{}, &filename_buf, dest_dir) catch |err| {
+                const name = filename_buf[0..entry.filename_len];
+                switch (err) {
+                    error.PathAlreadyExists => {
+                        const stat = try dest_dir.statFile(io, name, .{ .follow_symlinks = false });
+                        if (stat.kind != .file) {
+                            log.warn("TODO handle non-file path already exists", .{});
+                            continue;
+                        }
+
+                        try dest_dir.deleteFile(io, name);
+
+                        entry.extract(&zip_reader, .{}, &filename_buf, dest_dir) catch |err2| {
+                            log.err("unable to extract '{s}': {t}", .{ name, err2 });
+                            error_count += 1;
+                            continue;
+                        };
+                    },
+                    else => {
+                        log.err("unable to extract '{s}': {t}", .{ name, err });
+                        error_count += 1;
+                        continue;
+                    },
+                }
             };
             const name = filename_buf[0..entry.filename_len];
             if (verbose) log.info("extracted {s}", .{name});
             if (name.len > 0 and name[name.len - 1] != '/')
                 try extracted.append(gpa, try gpa.dupe(u8, name));
         }
+        if (error_count > 0) {
+            log.err("extraction failed, see previous errors", .{});
+            return error.ExtractionFailed;
+        }
     }
 
+    var maybe_bin_dir_path: ?[]const u8 = null;
     var linked: usize = 0;
     for (extracted.items) |name| {
         if (!isMainBinary(name, options.spec.platform)) continue;
@@ -112,6 +130,8 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
             };
             linked += @intFromBool(made_link);
         }
+        if (maybe_bin_dir_path == null)
+            maybe_bin_dir_path = path.dirname(name);
     }
 
     if (options.setup_links) {
@@ -131,8 +151,14 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
         }
     }
 
-    if (options.self_contained) {
-        if (dest_dir.createFile(io, "_sc_", .{})) |sc| {
+    if (options.self_contained) blk: {
+        const bin_dir_path = maybe_bin_dir_path orelse {
+            log.warn("could not find the main bin dir to create the self-contained marker", .{});
+            break :blk;
+        };
+        var path_buf: [256]u8 = undefined;
+        const sc_path = try std.mem.print(&path_buf, "{s}/_sc_", .{ bin_dir_path });
+        if (dest_dir.createFile(io, sc_path, .{})) |sc| {
             sc.close(io);
             log.info("installed in self-contained mode, remove '_sc_' from install dir to revert", .{});
         } else |err| switch (err) {
