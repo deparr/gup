@@ -227,7 +227,7 @@ pub const Install = struct {
         return .{
             .spec = .default,
             .install_source = .{ .remote = {} },
-            .dir = if (builtin.target.os.tag == .windows) "~/Appdata/local/gup" else "~/.local/bin",
+            .dir = if (builtin.target.os.tag == .windows) "~/AppData/Local/Programs/gup" else "~/.local/bin",
             .link_name = "godot",
             .setup_links = true,
             .self_contained = false,
