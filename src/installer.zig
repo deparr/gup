@@ -68,6 +68,17 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
         var filename_buf: [512]u8 = undefined;
         var iter = try std.zip.Iterator.init(&zip_reader);
         while (try iter.next()) |entry| {
+            const name = try entry.getFilename(&zip_reader, &filename_buf, .{});
+            if (!isValidEntryName(name)) {
+                log.err("aborting extract, potenially unsafe zip entry: {f}", .{std.ascii.hexEscape(name, .lower)});
+                return error.InvalidZipEntry;
+            }
+        }
+    }
+    {
+        var filename_buf: [512]u8 = undefined;
+        var iter = try std.zip.Iterator.init(&zip_reader);
+        while (try iter.next()) |entry| {
             entry.extract(&zip_reader, .{}, &filename_buf, dest_dir) catch |err| switch (err) {
                 error.PathAlreadyExists => {
                     const name = filename_buf[0..entry.filename_len];
@@ -133,6 +144,24 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
 
     zip_file.close(io);
     dest_dir.close(io);
+}
+
+fn isValidEntryName(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '/') return false;
+
+    const trimmed = if (name[name.len - 1] == '/') name[0 .. name.len - 1] else name;
+    if (trimmed.len == 0) return false;
+
+    var it = mem.splitScalar(u8, trimmed, '/');
+    while (it.next()) |seg| {
+        if (seg.len == 0) return false;
+        if (strcmp(seg, ".") or strcmp(seg, "..")) return false;
+        for (seg) |c| switch (c) {
+            0...0x1f, 0x7f, '\\', ':' => return false,
+            else => {},
+        };
+    }
+    return true;
 }
 
 fn isMainBinary(name: []const u8, platform: Config.Platform) bool {
