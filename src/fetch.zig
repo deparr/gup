@@ -59,7 +59,8 @@ pub fn fetchPackage(io: Io, gpa: Allocator, cache: Cache, spec: PackageSpec, sou
                 try fetchPackageSums(io, gpa, cache, spec.version, pretty_print);
             },
             else => {
-                log.err("unable to create {f} hash file {t}", .{ spec.version, err });
+                log.err("unable to open {f} checksum file: {t}", .{ spec.version, err });
+                return err;
             },
         }
     }
