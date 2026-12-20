@@ -23,7 +23,6 @@ pub const ParseError = error{
 command: Command,
 verbose: bool,
 dry_run: bool,
-show_help: bool,
 cache_dir: ?[]const u8,
 
 pub fn parse(arena: Allocator, env: *std.process.Environ.Map, args: []const []const u8) ParseError!Config {
@@ -39,7 +38,6 @@ fn initDefault() Config {
         .command = .{ .help = Config.usage },
         .verbose = builtin.optimize == .debug,
         .dry_run = false,
-        .show_help = false,
         .cache_dir = null,
     };
 }
@@ -57,6 +55,16 @@ fn applyEnv(self: *Config, env: *std.process.Environ.Map) void {
 }
 
 fn parseCli(self: *Config, arena: Allocator, env: *std.process.Environ.Map, args: []const []const u8) !void {
+    // check for --help separately to always get the right help message
+    // and avoid invalid or missing arg errors
+    for (args) |arg| {
+        if (argKind(arg) == .positional) continue;
+        const option = parseArg(arg).option;
+        if (option.isKey("help", "h")) {
+            self.command = .{ .help = commandHelp(args) };
+            return;
+        }
+    }
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         const parsed = parseArg(args[i]);
@@ -84,11 +92,6 @@ fn parseCli(self: *Config, arena: Allocator, env: *std.process.Environ.Map, args
                 return error.UnknownArg;
             },
         }
-    }
-    // check for help again, incase --help was passed to sub command
-    // eg. gup install 4.8 --script=dotnet --help
-    if (self.show_help) {
-        self.command = .{ .help = commandHelp(args[i + 1 ..]) };
     }
 }
 
@@ -125,10 +128,6 @@ fn applyOpt(self: *Config, opt: Opt, args: []const []const u8, i: *usize) !bool 
     }
     if (opt.isKey("dry-run", "n")) {
         self.dry_run = opt.boolValue();
-        return true;
-    }
-    if (opt.isKey("help", "h")) {
-        self.show_help = true;
         return true;
     }
     if (opt.isKey("cache", "C")) {
