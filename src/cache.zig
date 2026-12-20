@@ -118,6 +118,14 @@ pub fn openPackageFile(self: Cache, io: std.Io, version: Version, sub_path: []co
     return self.root.openFile(io, package_path, .{});
 }
 
+pub fn removePackageFile(self: Cache, io: std.Io, version: Version, sub_path: []const u8) !void {
+    var version_name_buf: [64]u8 = undefined;
+    const version_name = try versionDirName(&version_name_buf, version);
+    var path_buf: [256]u8 = undefined;
+    const package_path = try std.mem.print(&path_buf, "{s}/{s}", .{ version_name, sub_path });
+    try self.root.deleteFile(io, package_path);
+}
+
 const Writer = struct {
     dir: Io.Dir,
     file: Io.File,

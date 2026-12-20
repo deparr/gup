@@ -63,6 +63,12 @@ pub fn fetchPackage(io: Io, gpa: Allocator, cache: Cache, spec: PackageSpec, sou
             },
         }
     }
+
+    if (!try cache.packageIsValid(io, spec)) {
+        log.err("failed to validate fetched package: {f}", .{std.fmt.alt(spec.version, .formatFlavor)});
+        try cache.removePackageFile(io, spec.version, spec.slug);
+        return error.ChecksumMismatch;
+    }
 }
 
 fn fetchPackageSums(io: Io, gpa: Allocator, cache: Cache, version: Version, pretty_print: bool) !void {
