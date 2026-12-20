@@ -23,6 +23,7 @@ pub const ParseError = error{
 command: Command,
 verbose: bool,
 dry_run: bool,
+show_help: bool,
 cache_dir: ?[]const u8,
 
 pub fn parse(arena: Allocator, env: *std.process.Environ.Map, args: []const []const u8) ParseError!Config {
@@ -38,6 +39,7 @@ fn initDefault() Config {
         .command = .{ .help = Config.usage },
         .verbose = builtin.optimize == .debug,
         .dry_run = false,
+        .show_help = false,
         .cache_dir = null,
     };
 }
@@ -72,8 +74,9 @@ fn parseCli(self: *Config, arena: Allocator, env: *std.process.Environ.Map, args
                     .fetch => .{ .fetch = try Fetch.parse(env, command_args, self) },
                     .cache => .{ .cache = try Cache.parse(arena, env, command_args, self) },
                 };
+
                 // assume sub command finishes parsing args
-                return;
+                break;
             },
             .option => |opt| {
                 if (try self.applyOpt(opt, args, &i)) continue;
@@ -81,6 +84,11 @@ fn parseCli(self: *Config, arena: Allocator, env: *std.process.Environ.Map, args
                 return error.UnknownArg;
             },
         }
+    }
+    // check for help again, incase --help was passed to sub command
+    // eg. gup install 4.8 --script=dotnet --help
+    if (self.show_help) {
+        self.command = .{ .help = commandHelp(args[i + 1 ..]) };
     }
 }
 
@@ -120,7 +128,7 @@ fn applyOpt(self: *Config, opt: Opt, args: []const []const u8, i: *usize) !bool 
         return true;
     }
     if (opt.isKey("help", "h")) {
-        self.command = .{ .help = Config.usage };
+        self.show_help = true;
         return true;
     }
     if (opt.isKey("cache", "C")) {
