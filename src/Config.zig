@@ -200,7 +200,10 @@ pub const Install = struct {
                         log.warn("ignoring extra positional arg: {s}", .{arg});
                     } else {
                         seen_version = true;
-                        install.spec.version = try Version.parse(arg);
+                        install.spec.version = Version.parse(arg) catch |err| {
+                            Version.logParseErr(err, arg);
+                            return error.InvalidVersion;
+                        };
                     }
                 },
                 .option => |opt| {
@@ -334,8 +337,8 @@ pub const Cache = struct {
                         continue;
                     }
 
-                    const version = Version.parse(arg) catch {
-                        log.err("Unable to parse arg as version: '{s}'", .{arg});
+                    const version = Version.parse(arg) catch |err| {
+                        Version.logParseErr(err, arg);
                         return error.InvalidVersion;
                     };
                     try versions.append(arena, version);
@@ -405,7 +408,10 @@ pub const Fetch = struct {
                         log.warn("ignoring extra positional arg: {s}", .{arg});
                     } else {
                         seen_version = true;
-                        fetch.spec.version = try Version.parse(arg);
+                        fetch.spec.version = Version.parse(arg) catch |err| {
+                            Version.logParseErr(err, arg);
+                            return error.InvalidVersion;
+                        };
                     }
                 },
                 .option => |opt| {
@@ -660,7 +666,6 @@ pub const Version = struct {
 
     // todo string lifetimes, right now this parses from env and clis
     // so should be fine to just ignore them
-    // todo handle *extra* numbers in version string
     pub fn parse(str: []const u8) !Version {
         var flavor: []const u8 = "stable";
         var nums: []const u8 = str;
@@ -668,26 +673,17 @@ pub const Version = struct {
             flavor = str[dash + 1 ..];
             nums = str[0..dash];
         }
-        if (flavor.len == 0) {
-            log.err("expected flavor after '-' in version string", .{});
-            return error.InvalidVersion;
-        }
+        if (flavor.len == 0) return error.MissingFlavor;
+        for (flavor) |c| switch (c) {
+            'A'...'Z','a'...'z','0'...'9','.','_' => {},
+            else => return error.InvalidFlavor,
+        };
 
         var it = std.mem.splitScalar(u8, nums, '.');
-        const major = try parseNum(it.first()) orelse {
-            log.err("missing major version number in version string", .{});
-            return error.InvalidVersion;
-        };
-        const minor = try parseNum(it.next()) orelse {
-            log.err("missing minor version number in version string", .{});
-            return error.InvalidVersion;
-        };
+        const major = try parseNum(it.first()) orelse return error.MissingMajor;
+        const minor = try parseNum(it.next()) orelse return error.MissingMinor;
         const patch = try parseNum(it.next());
-
-        if (patch != null and it.peek() != null) {
-            log.err("trailing number segments in version string", .{});
-            return error.InvalidVersion;
-        }
+        if (patch != null and it.peek() != null) return error.TrailingSegment;
 
         return .{
             .major = major,
@@ -695,6 +691,26 @@ pub const Version = struct {
             .patch = patch,
             .flavor = flavor,
         };
+    }
+
+    const ParseError = error{
+        MissingFlavor,
+        MissingMajor,
+        MissingMinor,
+        TrailingSegment,
+        InvalidNumber,
+        InvalidFlavor,
+    };
+
+    fn logParseErr(err: Version.ParseError, str: []const u8) void {
+        switch (err) {
+            error.MissingFlavor => log.err("expected flavor after '-' in '{s}'", .{str}),
+            error.MissingMajor => log.err("missing major version number in '{s}'", .{str}),
+            error.MissingMinor => log.err("missing minor version number in '{s}'", .{str}),
+            error.TrailingSegment => log.err("trailing number segments in '{s}'", .{str}),
+            error.InvalidNumber => log.err("invalid number in '{s}'", .{str}),
+            error.InvalidFlavor => log.err("flavor contains invalid characters in '{s}'", .{ str }),
+        }
     }
 
     pub fn format(self: Version, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -719,10 +735,10 @@ pub const Version = struct {
             strcmp(self.flavor, other.flavor);
     }
 
-    fn parseNum(str: ?[]const u8) !?u32 {
+    fn parseNum(str: ?[]const u8) Version.ParseError!?u32 {
         if (str == null) return null;
 
-        return std.fmt.parseInt(u32, str.?, 10) catch error.InvalidVersion;
+        return std.fmt.parseInt(u32, str.?, 10) catch error.InvalidNumber;
     }
 };
 
