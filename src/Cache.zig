@@ -94,14 +94,21 @@ pub fn packageIsValid(self: Cache, io: std.Io, spec: PackageSpec) !bool {
     try hashing.writer.flush();
     hashing.hasher.final(&package_digest);
 
+    const target_checksum_id = try std.mem.print(&path_buf, "Godot_v{f}_{s}", .{
+        std.fmt.alt(spec.version, .formatFlavor),
+        spec.slug
+    });
+    log.debug("target_checksum_id {s}", .{target_checksum_id});
     var reader = hash_file.reader(io, &stream_buf);
     while (try reader.interface.takeDelimiter('\n')) |line| {
         const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
+        if (trimmed.len == 0) continue;
         var iter = std.mem.tokenizeScalar(u8, trimmed, ' ');
-        const true_digest = iter.next() orelse return false;
-        const id = iter.next() orelse return false;
+        const true_digest = iter.next() orelse continue;
+        var id = iter.next() orelse continue;
+        if (id.len > 0 and id[0] == '*') id = id[1..];
 
-        if (std.mem.find(u8, id, spec.slug) == null) continue;
+        if (!std.mem.eql(u8, id, target_checksum_id)) continue;
 
         const decoded_digest = hex.encode(&package_digest, Sha512.digest_length * 2);
         return std.ascii.eqlIgnoreCase(&decoded_digest, true_digest);
