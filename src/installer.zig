@@ -53,7 +53,17 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
     errdefer zip_file.close(io);
     var zip_reader = zip_file.reader(io, &buf);
     try zip_reader.seekTo(0);
-
+    {
+        var filename_buf: [512]u8 = undefined;
+        var iter = try std.zip.Iterator.init(&zip_reader);
+        while (try iter.next()) |entry| {
+            const name = try entry.getFilename(&zip_reader, &filename_buf, .{});
+            if (!isValidEntryName(name)) {
+                log.err("aborting extract, potentially unsafe zip entry: {f}", .{std.ascii.hexEscape(name, .lower)});
+                return error.InvalidZipEntry;
+            }
+        }
+    }
     const dest_dir = try std.Io.Dir.cwd().createDirPathOpen(io, options.dir, .{});
     errdefer dest_dir.close(io);
 
@@ -63,17 +73,6 @@ pub fn installPackage(io: Io, gpa: Allocator, cache: Cache, options: InstallOpti
     defer {
         for (extracted.items) |p| gpa.free(p);
         extracted.deinit(gpa);
-    }
-    {
-        var filename_buf: [512]u8 = undefined;
-        var iter = try std.zip.Iterator.init(&zip_reader);
-        while (try iter.next()) |entry| {
-            const name = try entry.getFilename(&zip_reader, &filename_buf, .{});
-            if (!isValidEntryName(name)) {
-                log.err("aborting extract, potenially unsafe zip entry: {f}", .{std.ascii.hexEscape(name, .lower)});
-                return error.InvalidZipEntry;
-            }
-        }
     }
     {
         var filename_buf: [512]u8 = undefined;
