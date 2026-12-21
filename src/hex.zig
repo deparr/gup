@@ -14,12 +14,6 @@ pub fn encode(bytes: []const u8, encoded_len: comptime_int) [encoded_len]u8 {
     return encoded;
 }
 
-pub fn encodeStream(bytes: []const u8, writer: *std.Io.Writer) !void {
-    for (bytes) |b| {
-        try writer.writeByte(hextable[b >> 4]);
-        try writer.writeByteb(hextable[b & 0x0f]);
-    }
-}
 
 pub fn encodeCompare(bytes: []const u8, encoded: []const u8) bool {
     if (encoded.len < bytes.len * 2) return false;
