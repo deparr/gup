@@ -18,16 +18,17 @@ pub const ParseError = error{
     MissingHomeVar,
     UnknownCommand,
     UnknownArg,
+    NoCacheDir,
 } || mem.Allocator.Error;
 
 command: Command,
 verbose: bool,
 dry_run: bool,
-cache_dir: ?[]const u8,
+cache_dir: []const u8,
 
 pub fn parse(arena: Allocator, env: *std.process.Environ.Map, args: []const []const u8) ParseError!Config {
     var config = Config.initDefault();
-    config.applyEnv(env);
+    try config.applyEnv(arena, env);
     try config.parseCli(arena, env, args);
     try config.finalize(arena, env);
     return config;
@@ -38,11 +39,11 @@ fn initDefault() Config {
         .command = .{ .help = Config.usage },
         .verbose = builtin.optimize == .debug,
         .dry_run = false,
-        .cache_dir = null,
+        .cache_dir = "",
     };
 }
 
-fn applyEnv(self: *Config, env: *std.process.Environ.Map) void {
+fn applyEnv(self: *Config, arena: Allocator, env: *std.process.Environ.Map) !void {
     if (env.get("GUP_VERBOSE")) |verbose| {
         self.verbose = readBoolOption(verbose);
     }
@@ -51,6 +52,22 @@ fn applyEnv(self: *Config, env: *std.process.Environ.Map) void {
     }
     if (env.get("GUP_CACHE_DIR")) |cache_dir| {
         self.cache_dir = cache_dir;
+    } else {
+        const root_prefix = "gup";
+        const path = std.fs.path;
+        const joiner = blk: switch (builtin.os.tag) {
+            .windows => {
+                if (env.get("LOCALAPPDATA")) |local_app_data| break :blk path.fmtJoin(&.{ local_app_data, root_prefix });
+                return error.NoCacheDir;
+            },
+            else => {
+                if (env.get("XDG_CACHE_HOME")) |xdg_cache| break :blk path.fmtJoin(&.{ xdg_cache, root_prefix });
+                if (env.get("HOME")) |home| break :blk path.fmtJoin(&.{ home, ".cache", root_prefix });
+                return error.NoCacheDir;
+            },
+        };
+
+        self.cache_dir = try std.fmt.allocPrint(arena, "{f}", .{joiner});
     }
 }
 
@@ -96,9 +113,9 @@ fn parseCli(self: *Config, arena: Allocator, env: *std.process.Environ.Map, args
 }
 
 fn finalize(self: *Config, arena: Allocator, env: *std.process.Environ.Map) !void {
-    if (self.cache_dir) |cache_dir| {
-        self.cache_dir = try expandHome(arena, env, cache_dir);
-    }
+    self.cache_dir = try expandHome(arena, env, self.cache_dir);
+    if (self.cache_dir.len == 0) return error.NoCacheDir;
+
     switch (self.command) {
         .install => |*install| {
             install.dir = try expandHome(arena, env, install.dir);
@@ -675,7 +692,7 @@ pub const Version = struct {
         }
         if (flavor.len == 0) return error.MissingFlavor;
         for (flavor) |c| switch (c) {
-            'A'...'Z','a'...'z','0'...'9','.','_' => {},
+            'A'...'Z', 'a'...'z', '0'...'9', '.', '_' => {},
             else => return error.InvalidFlavor,
         };
 
@@ -709,7 +726,7 @@ pub const Version = struct {
             error.MissingMinor => log.err("missing minor version number in '{s}'", .{str}),
             error.TrailingSegment => log.err("trailing number segments in '{s}'", .{str}),
             error.InvalidNumber => log.err("invalid number in '{s}'", .{str}),
-            error.InvalidFlavor => log.err("flavor contains invalid characters in '{s}'", .{ str }),
+            error.InvalidFlavor => log.err("flavor contains invalid characters in '{s}'", .{str}),
         }
     }
 

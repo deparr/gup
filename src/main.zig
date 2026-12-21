@@ -26,6 +26,12 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(arena);
     const config = Config.parse(arena, environ, args[1..]) catch |err| {
         switch (err) {
+            error.NoCacheDir => {
+                log.err(
+                    "unable to resolve a cache dir. Either pass --cache-dir, or ensure one of these is set to a valid path: GUP_CACHE_DIR, XDG_CACHE_HOME (unix), HOME (unix), or LOCALAPPDATA (windows)",
+                    .{},
+                );
+            },
             error.UnknownArg, error.UnknownCommand, error.InvalidArg => {
                 log.info("try 'gup help [COMMAND]' for more info", .{});
             },
@@ -39,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
         return;
     }
 
-    var cache = try Cache.init(io, environ, config.cache_dir, config.verbose);
+    var cache = try Cache.init(io, config.cache_dir, config.verbose);
     defer cache.deinit(io);
     switch (config.command) {
         .install => |install_options| {

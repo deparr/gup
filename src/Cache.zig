@@ -18,27 +18,7 @@ pub const hash_file_name = "sha512-sums.txt";
 
 root: Io.Dir,
 
-pub fn init(io: std.Io, environ: *std.process.Environ.Map, override_dir: ?[]const u8, verbose: bool) !Cache {
-    const root_prefix = "gup";
-
-    var root_path_buf: [256]u8 = undefined;
-    const root_path = blk: {
-        if (override_dir) |override| break :blk override;
-        if (environ.get("GUP_CACHE_HOME")) |gup_cache| break :blk gup_cache;
-        const joiner = joiner: switch (builtin.target.os.tag) {
-            .windows => {
-                if (environ.get("LOCALAPPDATA")) |local_app_data| break :joiner path.fmtJoin(&.{ local_app_data, root_prefix });
-                return error.NoCacheDir;
-            },
-            else => {
-                if (environ.get("XDG_CACHE_HOME")) |xdg_cache| break :joiner path.fmtJoin(&.{ xdg_cache, root_prefix });
-                if (environ.get("HOME")) |home| break :joiner path.fmtJoin(&.{ home, ".cache", root_prefix });
-                return error.NoCacheDir;
-            },
-        };
-        break :blk try std.mem.print(&root_path_buf, "{f}", .{joiner});
-    };
-
+pub fn init(io: std.Io, root_path: []const u8, verbose: bool) !Cache {
     const root_dir = std.Io.Dir.cwd().createDirPathOpen(io, root_path, .{ .open_options = .{ .follow_symlinks = true, .iterate = true } }) catch |err| {
         log.err("opening cache ({s}): {t}", .{ root_path, err });
         return error.CacheInit;
