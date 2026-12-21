@@ -6,7 +6,6 @@ const Config = @import("Config.zig");
 const Cache = @import("Cache.zig");
 const fetch = @import("fetch.zig");
 const installer = @import("installer.zig");
-const progress = @import("progress.zig");
 
 const log = std.log.default;
 

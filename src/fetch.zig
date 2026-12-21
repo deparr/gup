@@ -86,7 +86,7 @@ fn fetchPackageSums(io: Io, gpa: Allocator, cache: Cache, version: Version, pret
     try pending.commit(io);
 }
 
-pub fn fetchRemote(io: Io, gpa: Allocator, uri: []const u8, writer: *std.Io.Writer, display_progress: bool) !void {
+fn fetchRemote(io: Io, gpa: Allocator, uri: []const u8, writer: *std.Io.Writer, display_progress: bool) !void {
     log.info("fetching remote: {s}", .{uri});
 
     var client = std.http.Client{ .io = io, .allocator = gpa };
@@ -105,12 +105,37 @@ pub fn fetchRemote(io: Io, gpa: Allocator, uri: []const u8, writer: *std.Io.Writ
 
     log.debug("remote file has len: {?d}", .{res.head.content_length});
 
-    var spinner: ?std.Io.Future(void) = if (display_progress) io.async(spin, .{io}) else null;
-    defer if (spinner) |*f| f.cancel(io);
+    var disp_buf: [64]u8 = undefined;
+    var stdout = Io.File.stdout().writer(io, &disp_buf);
+    var disp_writer = &stdout.interface;
+    var spinner = progress.Spinner.init(io);
 
-    var body_buf: [8192]u8 = undefined;
+    if (display_progress) disp_writer.writeAll("\x1b[?25l") catch {}; // hide cursor;
+    defer if (display_progress) {
+        // clear line, show cursor
+        disp_writer.writeAll("\x1b[2K\r\x1b[?25h") catch {};
+        disp_writer.flush() catch {};
+    };
+
+    var body_buf: [1024 * 16]u8 = undefined;
     var body_reader = res.reader(&body_buf);
-    _ = try body_reader.streamRemaining(writer);
+    var written: usize = 0;
+    const megabyte = 1024 * 1024;
+    const total = (res.head.content_length orelse 0) / megabyte;
+    while (true) {
+        const chunk = body_reader.stream(writer, .unlimited) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        written += chunk;
+        if (display_progress) {
+            disp_writer.print(
+                "\x1b[2K\r {s} downloading ... {d}MB / {d}MB",
+                .{ spinner.next(io), written / megabyte, total },
+            ) catch {};
+            disp_writer.flush() catch {};
+        }
+    }
     try writer.flush();
 }
 
@@ -168,19 +193,3 @@ pub fn platformQuery(spec: PackageSpec) []const u8 {
     };
 }
 
-/// spins until canceled
-// todo spinner that works with -fsingle-threaded
-fn spin(io: Io) void {
-    var spinner = progress.Spinner.init();
-    var buf: [64]u8 = undefined;
-    var stdout = Io.File.stdout().writer(io, &buf);
-    var w = &stdout.interface;
-
-    w.print("\x1b[?25l", .{}) catch {}; // hide cursor
-    while (io.sleep(.fromMilliseconds(100), .awake)) |_| {
-        w.print("\x1b[2K\r downloading... {s}", .{spinner.next()}) catch {};
-        w.flush() catch {};
-    } else |_| {}
-    w.print("\x1b[2K\r\x1b[?25h", .{}) catch {}; // show cursor
-    w.flush() catch {};
-}
