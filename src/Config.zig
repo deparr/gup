@@ -233,7 +233,7 @@ pub const Install = struct {
             }
         }
 
-        if (install.spec.version.equal(.empty)) {
+        if (install.install_source == .remote and install.spec.version.equal(.empty)) {
             requiredArgLog("VERSION", "install");
             return error.MissingRequiredArg;
         }
