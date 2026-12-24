@@ -51,7 +51,7 @@ gup cache 'C:\Users\Dpar\AppData\Local\gup':
 
   4.8-dev3/          189M
   ├ mono_win64.zip   109M
-  ├ sha512-sums.txt  0B
+  ├ sha512-sums.txt  5K
   └ win64.exe.zip    80M
 
 total_size: 455M
