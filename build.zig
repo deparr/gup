@@ -4,6 +4,8 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const target = b.standardTargetOptions(.{});
 
+    const emit_pdb = b.option(bool, "emit-pdb", "force emit pdb") orelse false;
+
     const exe = b.addExecutable(.{
         .name = "gup",
         .root_module = b.createModule(.{
@@ -31,7 +33,9 @@ pub fn build(b: *std.Build) void {
     }
     exe.root_module.addOptions("build_info", build_info);
 
-    b.installArtifact(exe);
+    b.getInstallStep().dependOn(&b.addInstallArtifact(exe, .{
+        .pdb_dir = if (optimize == .debug or emit_pdb) .default else .disabled,
+    }).step);
 }
 
 fn runWithTrim(b: *std.Build, args: []const []const u8) []const u8 {
